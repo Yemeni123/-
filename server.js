@@ -109,10 +109,49 @@ setInterval(() => {
 }, 600000).unref();
 
 // fetch with a timeout that never exceeds the remaining time of the current turn
+// Shared Yemot-only circuit breaker: no further API requests after an explicit account lock.
+const YEMOT_LOCK_PAUSE_MS = 30 * 60 * 1000;
+let yemotLockedUntil = 0;
+let yemotProbe = false;
+function yemotLockError() {
+  const e = new Error('Yemot API account locked; requests paused');
+  e.yemotLocked = true;
+  return e;
+}
 async function http(url, opt, ms, deadline) {
   const left = deadline ? deadline - Date.now() : ms;
   if (left < 800) { const e = new Error('turn budget exhausted'); e.budget = true; throw e; }
-  return fetch(url, { ...opt, signal: AbortSignal.timeout(Math.min(ms, left)) });
+  const isYemot = String(url).startsWith(YM);
+  if (!isYemot) return fetch(url, { ...opt, signal: AbortSignal.timeout(Math.min(ms, left)) });
+  if (yemotProbe || Date.now() < yemotLockedUntil) throw yemotLockError();
+  const probe = yemotLockedUntil !== 0;
+  if (probe) yemotProbe = true;
+  try {
+    const r = await fetch(url, { ...opt, signal: AbortSignal.timeout(Math.min(ms, left)) });
+    let j;
+    if (/json/i.test(r.headers.get('content-type') || '')) {
+      j = await r.clone().json().catch(() => null);
+    }
+    if (j && /account\s+lock(?:ed)?/i.test(String(j.message || '')) && j.responseStatus !== 'OK') {
+      if (!yemotLockedUntil || probe) console.warn('Yemot API account locked; pausing API requests for 30 minutes');
+      yemotLockedUntil = Date.now() + YEMOT_LOCK_PAUSE_MS;
+      throw yemotLockError();
+    }
+    if (probe) {
+      if (r.ok && (!j || j.responseStatus === 'OK')) {
+        yemotLockedUntil = 0;
+        console.log('Yemot API cooldown probe completed');
+      } else {
+        yemotLockedUntil = Date.now() + YEMOT_LOCK_PAUSE_MS;
+      }
+    }
+    return r;
+  } catch (e) {
+    if (probe) yemotLockedUntil = Date.now() + YEMOT_LOCK_PAUSE_MS;
+    throw e;
+  } finally {
+    if (probe) yemotProbe = false;
+  }
 }
 
 // opt.retries: extra tries beyond one pass over the keys (default 1); opt.ms: timeout of a single try
@@ -553,7 +592,7 @@ async function download(name, deadline, d) {
           ' type=' + (r.headers.get('content-type') || '') +
           ' response=' + b.subarray(0, 100).toString('utf8').replace(/[\r\n]+/g, ' ');
       } catch (e) {
-        if (isBudget(e)) throw e;
+        if (isBudget(e) || e.yemotLocked) throw e;
         last = a.method + ' error=' + e.message;
       }
     }
@@ -586,7 +625,7 @@ async function upload(name, buf, deadline, d, ms) {
       if (r.ok && j.responseStatus === 'OK') return;
       last = JSON.stringify(j).slice(0, 200);
     } catch (e) {
-      if (isBudget(e)) throw e;
+      if (isBudget(e) || e.yemotLocked) throw e;
       last = e.message;
       if (ms && e.name === 'TimeoutError') break;
     }
@@ -608,7 +647,7 @@ async function uploadText(name, text, deadline, d) {
     if (r.ok && j.responseStatus === 'OK') return;
     last = JSON.stringify(j).slice(0, 200);
   } catch (e) {
-    if (isBudget(e)) throw e;
+    if (isBudget(e) || e.yemotLocked) throw e;
     last = e.message;
   }
   try {
@@ -619,7 +658,7 @@ async function uploadText(name, text, deadline, d) {
     if (r.ok && j.responseStatus === 'OK') return;
     last += ' | ' + JSON.stringify(j).slice(0, 150);
   } catch (e) {
-    if (isBudget(e)) throw e;
+    if (isBudget(e) || e.yemotLocked) throw e;
     last += ' | ' + e.message;
   }
   throw new Error('text upload failed ' + last);
@@ -633,7 +672,7 @@ async function downloadText(name, deadline, d) {
 
 // cleanup is best effort and never blocks or fails a call
 function del(name, d) {
-  fetch(YM + 'FileAction?token=' + encodeURIComponent(TOKEN) + '&action=delete&what=' + encodeURIComponent(yp(name, d)), { signal: AbortSignal.timeout(8000) }).catch(() => {});
+  http(YM + 'FileAction?token=' + encodeURIComponent(TOKEN) + '&action=delete&what=' + encodeURIComponent(yp(name, d)), {}, 8000).catch(() => {});
 }
 
 app.get('/', (q, r) => { r.set('Access-Control-Allow-Origin', '*'); r.send('ok'); });
