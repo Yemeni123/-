@@ -780,21 +780,13 @@ async function doTurn(s, q, id, T0, typed) {
   const more = pre => ask(pre + '.t-' + KB_MORE);
   const deadline = T0 + BUDGET;
   const qn = s.name;
-  let stage = 'recording';
   try {
     let userPart;
     if (typed) {
       userPart = { text: 'השאלה הוקלדה במקשי הטלפון ולכן ייתכנו בה שגיאות כתיב ובלי סימני פיסוק. הבן את הכוונה וענה: ' + typed };
     } else {
       const recordingPath = String(q[s.p] || '').trim();
-      const validPath = /^(?:ivr2:)?\/?[0-9]+(?:\/[0-9]+)*\/[a-zA-Z0-9_-]+\.wav$/i.test(recordingPath);
-      const expected = yp(qn, s.d);
-      const actual = validPath ? (recordingPath.startsWith('ivr2:') ? recordingPath : 'ivr2:' + (recordingPath.startsWith('/') ? '' : '/') + recordingPath) : expected;
-      let audio;
-      if (actual !== expected) {
-        try { audio = await download(actual, Math.min(deadline, Date.now()+12000), s.d); }
-        catch (e) { console.warn(id, 'callback path unavailable; trying expected recording'); audio = await download(qn, deadline, s.d); }
-      } else { audio = await download(qn, deadline, s.d); }
+      const audio = await download(recordingPath.startsWith('/') || recordingPath.startsWith('ivr2:') ? recordingPath : qn, deadline, s.d);
       if (recordingPath.startsWith('/') || recordingPath.startsWith('ivr2:')) {
         console.log(id, 'recording downloaded', { path: recordingPath, bytes: audio.length });
       } else console.log(id, 'recording downloaded by expected name', { name: qn, bytes: audio.length });
@@ -804,7 +796,6 @@ async function doTurn(s, q, id, T0, typed) {
     if (s.r) { del(s.r, s.d); s.r = ''; }
     const t1 = Date.now();
 
-    stage = 'model';
     const a = await askModel(s.sys, [...(s.base || []), ...s.h.slice(-8), { role: 'user', parts: [userPart] }], deadline, s);
     const parts = (((a.candidates || [])[0] || {}).content || {}).parts || [];
     let text = parts.filter(p => !p.thought).map(p => p.text || '').join('').trim();
@@ -821,11 +812,9 @@ async function doTurn(s, q, id, T0, typed) {
     if (saveHistory) queueHistorySave(s, { qt: qtext || 'לא תומללה', at: text });
     const t2 = Date.now();
 
-    stage = 'answer';
     let pcm = null;
     try {
-      const voiceBudget = Math.max(0, Math.min(60000, Number(process.env.IVR_TTS_BUDGET_MS || '12000') || 0));
-      if (voiceBudget && TTS_KEYS.length) pcm = await tts(text, Math.min(deadline, Date.now() + voiceBudget), { voice: VOICE_BY[s.vc], pace: s.pace });
+      pcm = await tts(text, deadline, { voice: VOICE_BY[s.vc], pace: s.pace });
     } catch (te) {
       console.error(id, 'gemini voice unavailable, Yemot reads the answer:', String(te.message).slice(0, 80));
     }
@@ -843,7 +832,7 @@ async function doTurn(s, q, id, T0, typed) {
     }
 
     const rn = 'r' + s.e + 'n' + s.n;
-    try { await upload(rn, pcm, Math.min(deadline, Date.now() + 5000), s.d); } catch (e) { console.warn('voice upload failed; using Yemot voice'); return more('t-' + (sp(text) || ERR) + tail); }
+    await upload(rn, pcm, deadline, s.d);
     s.r = rn;
     console.log(id, 'turn', s.n, typed ? 'ok (typed)' : 'ok', 'gemini', t2 - t1, 'ms tts', t3 - t2, 'ms total', Date.now() - T0, 'ms');
     return more('f-' + s.d + '/' + rn + tail);
@@ -851,9 +840,6 @@ async function doTurn(s, q, id, T0, typed) {
     console.error(id, 'turn', s.n, 'failed after', Date.now() - T0, 'ms:', e.message, e.stderr ? '| ' + String(e.stderr).replace(/\s+/g, ' ') : '');
     s.mediaP = null;
     if (!typed) del(qn, s.d);
-    console.error(id, 'failed stage', stage);
-    if (stage === 'recording' && !typed) return askFor(s, 't-' + sp('לא הצלחתי לקבל את ההקלטה נסה להקליט שוב'));
-    if (stage === 'model') return ask('t-' + sp(e.status === 429 ? 'מכסת הבינה המלאכותית נוצלה נסה מאוחר יותר' : 'שירות הבינה המלאכותית לא הצליח לענות נסה שוב'));
     return ask('t-' + ERR);
   }
 }
@@ -873,11 +859,11 @@ async function saveTurn(s, sv) {
   if (!s.cid) { s.cid = Date.now().toString(36).padStart(8, '0'); s.tn = 0; }
   const cid = s.cid, t = ++s.tn;
   const dl = Date.now() + 45000;
-  await Promise.all([['q', sv.qt], ['a', sv.at]].map(async ([suffix, value]) => {
-    const name = hName(s.historyOwner || s.ph, cid, 't' + t + suffix);
+  for (const [suffix, value] of [['q', sv.qt], ['a', sv.at]]) {
+    const name = hName(s.ph, cid, 't' + t + suffix);
     try { await uploadText(name, value, dl, HD); }
     catch (e) { await uploadText(name, value, Date.now() + 45000, HD); }
-  }));
+  }
   console.log('history turn saved', t);
 }
 function queueHistorySave(s, sv) {
@@ -891,15 +877,13 @@ async function histList(ph, deadline) {
   const j = await r.json().catch(() => ({}));
   if (j.responseStatus !== 'OK') throw new Error('history list failed ' + JSON.stringify(j).slice(0, 120));
   const txt = JSON.stringify(j);
-  const re = /p(\d{7,15})c([0-9a-z]{8})(?:t(\d+)([qa])|n)\.(wav|txt)/gi;
+  const re = new RegExp('p' + ph + 'c([0-9a-z]{8})(?:t(\\d+)([qa])|n)\\.(wav|txt)', 'g');
   const map = new Map();
   let m;
   while ((m = re.exec(txt))) {
-    if (normalizeAdminPhone(m[1]) !== normalizeAdminPhone(ph)) continue;
-    const key = m[1] + ':' + m[2];
-    const c = map.get(key) || { owner: m[1], cid: m[2], turns: {}, name: false };
-    if (m[3]) { const tt = c.turns[m[3]] = c.turns[m[3]] || {}; tt[m[4]] = true; if (m[5].toLowerCase() === 'txt') tt.txt = true; } else c.name = true;
-    map.set(key, c);
+    const c = map.get(m[1]) || { cid: m[1], turns: {}, name: false };
+    if (m[2]) { const tt = c.turns[m[2]] = c.turns[m[2]] || {}; tt[m[3]] = true; if (m[4] === 'txt') tt.txt = true; } else c.name = true;
+    map.set(m[1], c);
   }
   return [...map.values()].filter(c => sortedTurns(c).length).sort((x, y) => (x.cid < y.cid ? 1 : -1));
 }
@@ -919,7 +903,7 @@ function showItem(s, intro) {
   const msgs = [];
   if (intro) msgs.push('t-' + sp(intro));
   msgs.push('t-' + sp('שיחה מספר ' + (s.i + 1) + ' מתוך ' + s.list.length));
-  msgs.push(c.name ? 'f-' + HD + '/' + hName(c.owner || s.ph, c.cid, 'n') : 't-' + sp('מתאריך ' + dateOf(c.cid)));
+  msgs.push(c.name ? 'f-' + HD + '/' + hName(s.ph, c.cid, 'n') : 't-' + sp('מתאריך ' + dateOf(c.cid)));
   msgs.push('t-' + HMENU);
   s.hm = 'menu';
   return tapFor(s, msgs.join('.'));
@@ -933,11 +917,11 @@ async function playConv(s) {
     if (c.turns[n].txt) {
       // typed question: no recording, the Yemot voice reads the saved text
       let qt = '', at = '';
-      try { [qt, at] = await Promise.all([downloadText(hName(c.owner || s.ph, c.cid, 't' + n + 'q'), dl, HD), downloadText(hName(c.owner || s.ph, c.cid, 't' + n + 'a'), dl, HD)]); } catch (e) { console.error('history text failed:', e.message); }
+      try { [qt, at] = await Promise.all([downloadText(hName(s.ph, c.cid, 't' + n + 'q'), dl, HD), downloadText(hName(s.ph, c.cid, 't' + n + 'a'), dl, HD)]); } catch (e) { console.error('history text failed:', e.message); }
       msgs.push('t-' + sp('שאלה'), 't-' + (sp(qt) || sp('לא זמין')), 't-' + sp('תשובה'), 't-' + (sp(at) || sp('לא זמין')));
       continue;
     }
-    msgs.push('t-' + sp('שאלה'), 'f-' + HD + '/' + hName(c.owner || s.ph, c.cid, 't' + n + 'q'), 't-' + sp('תשובה'), 'f-' + HD + '/' + hName(c.owner || s.ph, c.cid, 't' + n + 'a'));
+    msgs.push('t-' + sp('שאלה'), 'f-' + HD + '/' + hName(s.ph, c.cid, 't' + n + 'q'), 't-' + sp('תשובה'), 'f-' + HD + '/' + hName(s.ph, c.cid, 't' + n + 'a'));
   }
   msgs.push('t-' + HMENU);
   s.hm = 'menu';
@@ -953,18 +937,17 @@ async function continueConv(s) {
   const parts = [{ text: 'זה ההקשר משיחה קודמת עם המשתמש. אחריו תגיע שאלה חדשה שלו, והמשך את השיחה בהתאם.' }];
   for (const n of last) {
     if (c.turns[n].txt) {
-      const [qt, at] = await Promise.all([downloadText(hName(c.owner || s.ph, c.cid, 't' + n + 'q'), dl, HD), downloadText(hName(c.owner || s.ph, c.cid, 't' + n + 'a'), dl, HD)]);
+      const [qt, at] = await Promise.all([downloadText(hName(s.ph, c.cid, 't' + n + 'q'), dl, HD), downloadText(hName(s.ph, c.cid, 't' + n + 'a'), dl, HD)]);
       parts.push({ text: 'שאלה קודמת של המשתמש: ' + qt }, { text: 'התשובה הקודמת שלך: ' + at });
       continue;
     }
-    const [qa, aa] = await Promise.all([download(hName(c.owner || s.ph, c.cid, 't' + n + 'q'), dl, HD), download(hName(c.owner || s.ph, c.cid, 't' + n + 'a'), dl, HD)]);
+    const [qa, aa] = await Promise.all([download(hName(s.ph, c.cid, 't' + n + 'q'), dl, HD), download(hName(s.ph, c.cid, 't' + n + 'a'), dl, HD)]);
     parts.push({ text: 'שאלה קודמת של המשתמש בהקלטה:' }, { inlineData: { mimeType: 'audio/wav', data: qa.toString('base64') } });
     parts.push({ text: 'התשובה הקודמת שלך בהקלטה:' }, { inlineData: { mimeType: 'audio/wav', data: aa.toString('base64') } });
   }
   s.base = [{ role: 'user', parts }, { role: 'model', parts: [{ text: 'הבנתי אמשיך את השיחה.' }] }];
   s.h = [];
   s.cid = c.cid;
-  s.historyOwner = c.owner || s.ph;
   s.tn = Math.max(...Object.keys(c.turns).map(Number));
   s.hm = 'talk';
   return tapAny(s, 't-' + sp('אפשר להמשיך הקלד באמצעות מקשי הטלפון או הקלט את עצמך'));
@@ -973,8 +956,6 @@ async function continueConv(s) {
 async function historyStep(s, q) {
   const deadline = Date.now() + 25000;
   if (!s.hm) {
-    const pending = calls['main:' + String(q.ApiCallId || '').replace(/[^a-zA-Z0-9]/g, '').slice(-24)];
-    if (pending && pending.saveQueue && normalizeAdminPhone(pending.ph) === normalizeAdminPhone(s.ph)) await Promise.race([pending.saveQueue, sleep(3500)]);
     s.list = await histList(s.ph, deadline);
     if (!s.list.length) return 'id_list_message=t-' + sp('אין עדיין שיחות שמורות');
     s.i = 0;
@@ -984,8 +965,8 @@ async function historyStep(s, q) {
   const c = s.list[s.i];
   if (s.hm === 'del') {
     if (d !== '1') return showItem(s, 'המחיקה בוטלה');
-    for (const n of Object.keys(c.turns)) { const x = c.turns[n].txt ? '.txt' : ''; del(hName(c.owner || s.ph, c.cid, 't' + n + 'q') + x, HD); del(hName(c.owner || s.ph, c.cid, 't' + n + 'a') + x, HD); }
-    if (c.name) del(hName(c.owner || s.ph, c.cid, 'n'), HD);
+    for (const n of Object.keys(c.turns)) { const x = c.turns[n].txt ? '.txt' : ''; del(hName(s.ph, c.cid, 't' + n + 'q') + x, HD); del(hName(s.ph, c.cid, 't' + n + 'a') + x, HD); }
+    if (c.name) del(hName(s.ph, c.cid, 'n'), HD);
     s.list.splice(s.i, 1);
     if (!s.list.length) return 'id_list_message=t-' + sp('השיחה נמחקה ואין עוד שיחות שמורות');
     s.i = Math.min(s.i, s.list.length - 1);
@@ -1003,7 +984,7 @@ async function historyStep(s, q) {
       s.hm = 'del';
       return tapFor(s, 't-' + sp('למחיקת השיחה לצמיתות הקש 1 לביטול הקש 2'));
     case '4': {
-      const f = hName(c.owner || s.ph, c.cid, 'n');
+      const f = hName(s.ph, c.cid, 'n');
       if (c.name) del(f, HD);
       s.hm = 'rename';
       s.n++;
@@ -1204,7 +1185,7 @@ app.post('/songs/delete', async (req, res) => {
 
 app.all(['/yemot', '/yemot/:e'], async (req, res) => {
   const q = { ...req.query, ...req.body };
-  const id = 'main:' + idOf(q);
+  const id = idOf(q);
   res.type('text/plain');
   const T0 = Date.now();
   const ext = EXTS[String(req.params.e || '')] || EXT_FIRST;
@@ -1216,7 +1197,6 @@ app.all(['/yemot', '/yemot/:e'], async (req, res) => {
 
     const s = calls[id] || (calls[id] = newSession(ext.d, ext.sys, ext.g, { ph: phoneOf(q) }));
     s.saveHistory = true;
-    if (!s.ph) s.ph = phoneOf(q);
     s.t = Date.now();
     if (requestedRootByStar(s, q)) { endCall(id); return res.send('go_to_folder=/'); }
 
@@ -1257,7 +1237,7 @@ const adminAuth = (q, s) => {
 };
 app.all('/admin', async (req, res) => {
   const q = { ...req.query, ...req.body };
-  const id = 'admin:' + idOf(q);
+  const id = idOf(q);
   res.type('text/plain');
   try {
     if (q.hangup === 'yes') { endCall(id); return res.send('noop=bye'); }
@@ -1285,7 +1265,7 @@ app.all('/admin', async (req, res) => {
 // the history extension: point an API extension of Yemot to https://<your service>/history
 app.all('/history', async (req, res) => {
   const q = { ...req.query, ...req.body };
-  const id = 'history:' + idOf(q);
+  const id = idOf(q);
   res.type('text/plain');
   const T0 = Date.now();
   try {
@@ -1294,7 +1274,7 @@ app.all('/history', async (req, res) => {
       return res.send('noop=bye');
     }
     if (!HD) return res.send('id_list_message=t-' + sp('שלוחת ההיסטוריה עדיין לא הוגדרה'));
-    const ph = phoneOf(q) || (calls[id] && calls[id].ph);
+    const ph = phoneOf(q);
     if (!ph) return res.send('id_list_message=t-' + sp('לא זוהה מספר הטלפון ולכן אי אפשר להשמיע היסטוריה'));
 
     const s = calls[id] || (calls[id] = newSession(HD, EXT_FIRST.sys, '', { ph, hm: '', list: [], i: 0 }));
