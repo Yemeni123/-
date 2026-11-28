@@ -780,13 +780,21 @@ async function doTurn(s, q, id, T0, typed) {
   const more = pre => ask(pre + '.t-' + KB_MORE);
   const deadline = T0 + BUDGET;
   const qn = s.name;
+  let stage = 'recording';
   try {
     let userPart;
     if (typed) {
       userPart = { text: 'השאלה הוקלדה במקשי הטלפון ולכן ייתכנו בה שגיאות כתיב ובלי סימני פיסוק. הבן את הכוונה וענה: ' + typed };
     } else {
       const recordingPath = String(q[s.p] || '').trim();
-      const audio = await download(recordingPath.startsWith('/') || recordingPath.startsWith('ivr2:') ? recordingPath : qn, deadline, s.d);
+      const validPath = /^(?:ivr2:)?\/?[0-9]+(?:\/[0-9]+)*\/[a-zA-Z0-9_-]+\.wav$/i.test(recordingPath);
+      const expected = yp(qn, s.d);
+      const actual = validPath ? (recordingPath.startsWith('ivr2:') ? recordingPath : 'ivr2:' + (recordingPath.startsWith('/') ? '' : '/') + recordingPath) : expected;
+      let audio;
+      if (actual !== expected) {
+        try { audio = await download(actual, Math.min(deadline, Date.now()+12000), s.d); }
+        catch (e) { console.warn(id, 'callback path unavailable; trying expected recording'); audio = await download(qn, deadline, s.d); }
+      } else { audio = await download(qn, deadline, s.d); }
       if (recordingPath.startsWith('/') || recordingPath.startsWith('ivr2:')) {
         console.log(id, 'recording downloaded', { path: recordingPath, bytes: audio.length });
       } else console.log(id, 'recording downloaded by expected name', { name: qn, bytes: audio.length });
@@ -796,6 +804,7 @@ async function doTurn(s, q, id, T0, typed) {
     if (s.r) { del(s.r, s.d); s.r = ''; }
     const t1 = Date.now();
 
+    stage = 'model';
     const a = await askModel(s.sys, [...(s.base || []), ...s.h.slice(-8), { role: 'user', parts: [userPart] }], deadline, s);
     const parts = (((a.candidates || [])[0] || {}).content || {}).parts || [];
     let text = parts.filter(p => !p.thought).map(p => p.text || '').join('').trim();
@@ -812,6 +821,7 @@ async function doTurn(s, q, id, T0, typed) {
     if (saveHistory) queueHistorySave(s, { qt: qtext || 'לא תומללה', at: text });
     const t2 = Date.now();
 
+    stage = 'answer';
     let pcm = null;
     try {
       const voiceBudget = Math.max(0, Math.min(60000, Number(process.env.IVR_TTS_BUDGET_MS || '12000') || 0));
@@ -841,6 +851,9 @@ async function doTurn(s, q, id, T0, typed) {
     console.error(id, 'turn', s.n, 'failed after', Date.now() - T0, 'ms:', e.message, e.stderr ? '| ' + String(e.stderr).replace(/\s+/g, ' ') : '');
     s.mediaP = null;
     if (!typed) del(qn, s.d);
+    console.error(id, 'failed stage', stage);
+    if (stage === 'recording' && !typed) return askFor(s, 't-' + sp('לא הצלחתי לקבל את ההקלטה נסה להקליט שוב'));
+    if (stage === 'model') return ask('t-' + sp(e.status === 429 ? 'מכסת הבינה המלאכותית נוצלה נסה מאוחר יותר' : 'שירות הבינה המלאכותית לא הצליח לענות נסה שוב'));
     return ask('t-' + ERR);
   }
 }
