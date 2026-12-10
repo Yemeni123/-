@@ -925,7 +925,7 @@ async function doTurn(s, q, id, T0, typed) {
     if (s.r) { del(s.r, s.d); s.r = ''; }
     const t1 = Date.now();
 
-    const a = await askModel(s.sys, [...(s.base || []), ...s.h.slice(-8), { role: 'user', parts: [userPart] }], deadline, s);
+    const a = s.personalGpt ? await personalGpt(s, userPart, typed, deadline) : await askModel(s.sys, [...(s.base || []), ...s.h.slice(-8), { role: 'user', parts: [userPart] }], deadline, s);
     const parts = (((a.candidates || [])[0] || {}).content || {}).parts || [];
     let text = parts.filter(p => !p.thought).map(p => p.text || '').join('').trim();
     if (!text) throw new Error('empty answer ' + JSON.stringify((a.promptFeedback || {})).slice(0, 100));
@@ -1474,6 +1474,45 @@ app.all('/admin', async (req, res) => {
 });
 
 // the history extension: point an API extension of Yemot to https://<your service>/history
+
+async function personalGpt(s, userPart, typed, deadline) {
+  let question = typed;
+  if (!question) {
+    const a = await textGen({contents:[{role:'user',parts:[{text:'תמלל את ההקלטה במדויק. החזר רק תמלול, אל תענה לשאלה.'},userPart]}]},deadline);
+    question = (((a.candidates||[])[0]||{}).content?.parts||[]).filter(p=>!p.thought).map(p=>p.text||'').join('').trim();
+  }
+  if (!question) throw Error('empty transcript');
+  const messages=[{role:'system',content:s.sys},...s.h.slice(-8).map(m=>({role:m.role==='model'?'assistant':'user',content:m.parts.map(p=>p.text||'').join(' ')})),{role:'user',content:question}];
+  for(let i=0;i<GROQ_KEYS.length;i++){
+    const key=GROQ_KEYS[grot++%GROQ_KEYS.length];
+    try{
+      const r=await http(GROQ_BASE,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+key},body:JSON.stringify({model:'openai/gpt-oss-120b',messages,max_completion_tokens:1500,reasoning_effort:'low',stream:false})},20000,deadline);
+      if(!r.ok)continue;
+      const j=await r.json();
+      const answer=String(j.choices?.[0]?.message?.content||'').trim();
+      if(answer)return {candidates:[{content:{parts:[{text:answer+' [[Q:'+question.replace(/[\[\]]/g,'').slice(0,500)+']]'}]}}]};
+    }catch(e){if(isBudget(e))throw e;}
+  }
+  throw Error('personal GPT unavailable');
+}
+app.all('/gpt',async(req,res)=>{
+  const q={...req.query,...req.body}, id='gpt-'+idOf(q);
+  res.type('text/plain');
+  try{
+    if(q.hangup==='yes'){endCall(id);return res.send('noop=bye');}
+    if(!GROQ_KEYS.length||!ADMIN_PHONE||!/^\d{3,12}$/.test(ADMIN_PIN)||normalizeAdminPhone(phoneOf(q))!==ADMIN_PHONE||!q.ApiCallId)return res.send('id_list_message=t-'+sp('אין הרשאה או שהשירות לא הוגדר'));
+    const s=calls[id]||(calls[id]=newSession('/5','אתה עוזר אישי בעברית. ענה בקצרה ובבהירות לשיחה טלפונית. אין לך גישה למייל או לחשבונות חיצוניים ואין לך יכולת לבצע בהם פעולות. אל תטען שביצעת פעולה חיצונית. שמור על שפה מכובדת ונקייה.', '',{ph:phoneOf(q),personalGpt:true,adminOk:false}));
+    s.t=Date.now();
+    if(requestedRootByStar(s,q)){endCall(id);return res.send('go_to_folder=/');}
+    if(!adminAuth(q,s)){
+      s.n++;s.mode='admin-pin';s.p='P'+s.e+s.n;
+      return res.send('read=t-'+sp('הקש קוד אישי ולסיום סולמית')+'='+s.p+',no,12,3,15,No');
+    }
+    if(!s.mode)return res.send(tapAny(s,'t-'+sp('שלום הגעת לגי פי טי האישי להקלטה הקש אחת')));
+    return res.send(await turnStep(s,q,id,Date.now()));
+  }catch(e){console.warn('personal GPT route failed');return res.send('id_list_message=t-'+ERR);}
+});
+
 app.all('/history', async (req, res) => {
   const q = { ...req.query, ...req.body };
   const id = idOf(q);
