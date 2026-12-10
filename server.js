@@ -908,7 +908,7 @@ async function saveTurn(s, sv) {
   const cid = s.cid, t = ++s.tn;
   const dl = Date.now() + 45000;
   for (const [suffix, value] of [['q', sv.qt], ['a', sv.at]]) {
-    const name = hName(s.ph, cid, 't' + t + suffix);
+    const name = hName(s.historyOwner || s.ph, cid, 't' + t + suffix);
     try { await uploadText(name, value, dl, HD); }
     catch (e) { await uploadText(name, value, Date.now() + 45000, HD); }
   }
@@ -924,16 +924,33 @@ async function histList(ph, deadline) {
   const r = await http(YM + 'GetIVR2Dir?token=' + encodeURIComponent(TOKEN) + '&path=' + encodeURIComponent('ivr2:' + HD), {}, 10000, deadline);
   const j = await r.json().catch(() => ({}));
   if (j.responseStatus !== 'OK') throw new Error('history list failed ' + JSON.stringify(j).slice(0, 120));
-  const txt = JSON.stringify(j);
-  const re = new RegExp('p' + ph + 'c([0-9a-z]{8})(?:t(\\d+)([qa])|n)\\.(wav|txt)', 'g');
+  return parseHistoryList(j, ph);
+}
+
+// Match equivalent Israeli caller formats, retaining the original file owner.
+function parseHistoryList(j, ph) {
+  const owner = normalizeAdminPhone(ph);
+  if (!owner) return [];
   const map = new Map();
-  let m;
+  const txt = JSON.stringify(j);
+  const re = /(?<![A-Za-z0-9])p(\d{7,15})c([0-9a-z]{8})(?:t(\d+)([qa])|n)\.(wav|txt)(?![A-Za-z0-9])/g;
+  let m, total = 0, matched = 0;
   while ((m = re.exec(txt))) {
-    const c = map.get(m[1]) || { cid: m[1], turns: {}, name: false };
-    if (m[2]) { const tt = c.turns[m[2]] = c.turns[m[2]] || {}; tt[m[3]] = true; if (m[4] === 'txt') tt.txt = true; } else c.name = true;
-    map.set(m[1], c);
+    total++;
+    if (normalizeAdminPhone(m[1]) !== owner) continue;
+    matched++;
+    const key = m[1] + ':' + m[2];
+    const c = map.get(key) || { cid: m[2], owner: m[1], turns: {}, name: false };
+    if (m[3]) {
+      const tt = c.turns[m[3]] = c.turns[m[3]] || {};
+      tt[m[4]] = true;
+      if (m[5] === 'txt') tt.txt = true;
+    } else c.name = true;
+    map.set(key, c);
   }
-  return [...map.values()].filter(c => sortedTurns(c).length).sort((x, y) => (x.cid < y.cid ? 1 : -1));
+  const result = [...map.values()].filter(c => sortedTurns(c).length).sort((x, y) => y.cid.localeCompare(x.cid));
+  console.log('history lookup counts', { total, matched, conversations: result.length });
+  return result;
 }
 
 const dateOf = cid => {
@@ -951,7 +968,7 @@ function showItem(s, intro) {
   const msgs = [];
   if (intro) msgs.push('t-' + sp(intro));
   msgs.push('t-' + sp('שיחה מספר ' + (s.i + 1) + ' מתוך ' + s.list.length));
-  msgs.push(c.name ? 'f-' + HD + '/' + hName(s.ph, c.cid, 'n') : 't-' + sp('מתאריך ' + dateOf(c.cid)));
+  msgs.push(c.name ? 'f-' + HD + '/' + hName(c.owner || s.ph, c.cid, 'n') : 't-' + sp('מתאריך ' + dateOf(c.cid)));
   msgs.push('t-' + HMENU);
   s.hm = 'menu';
   return tapFor(s, msgs.join('.'));
@@ -965,11 +982,11 @@ async function playConv(s) {
     if (c.turns[n].txt) {
       // typed question: no recording, the Yemot voice reads the saved text
       let qt = '', at = '';
-      try { [qt, at] = await Promise.all([downloadText(hName(s.ph, c.cid, 't' + n + 'q'), dl, HD), downloadText(hName(s.ph, c.cid, 't' + n + 'a'), dl, HD)]); } catch (e) { console.error('history text failed:', e.message); }
+      try { [qt, at] = await Promise.all([downloadText(hName(c.owner || s.ph, c.cid, 't' + n + 'q'), dl, HD), downloadText(hName(c.owner || s.ph, c.cid, 't' + n + 'a'), dl, HD)]); } catch (e) { console.error('history text failed:', e.message); }
       msgs.push('t-' + sp('שאלה'), 't-' + (sp(qt) || sp('לא זמין')), 't-' + sp('תשובה'), 't-' + (sp(at) || sp('לא זמין')));
       continue;
     }
-    msgs.push('t-' + sp('שאלה'), 'f-' + HD + '/' + hName(s.ph, c.cid, 't' + n + 'q'), 't-' + sp('תשובה'), 'f-' + HD + '/' + hName(s.ph, c.cid, 't' + n + 'a'));
+    msgs.push('t-' + sp('שאלה'), 'f-' + HD + '/' + hName(c.owner || s.ph, c.cid, 't' + n + 'q'), 't-' + sp('תשובה'), 'f-' + HD + '/' + hName(c.owner || s.ph, c.cid, 't' + n + 'a'));
   }
   msgs.push('t-' + HMENU);
   s.hm = 'menu';
@@ -985,17 +1002,18 @@ async function continueConv(s) {
   const parts = [{ text: 'זה ההקשר משיחה קודמת עם המשתמש. אחריו תגיע שאלה חדשה שלו, והמשך את השיחה בהתאם.' }];
   for (const n of last) {
     if (c.turns[n].txt) {
-      const [qt, at] = await Promise.all([downloadText(hName(s.ph, c.cid, 't' + n + 'q'), dl, HD), downloadText(hName(s.ph, c.cid, 't' + n + 'a'), dl, HD)]);
+      const [qt, at] = await Promise.all([downloadText(hName(c.owner || s.ph, c.cid, 't' + n + 'q'), dl, HD), downloadText(hName(c.owner || s.ph, c.cid, 't' + n + 'a'), dl, HD)]);
       parts.push({ text: 'שאלה קודמת של המשתמש: ' + qt }, { text: 'התשובה הקודמת שלך: ' + at });
       continue;
     }
-    const [qa, aa] = await Promise.all([download(hName(s.ph, c.cid, 't' + n + 'q'), dl, HD), download(hName(s.ph, c.cid, 't' + n + 'a'), dl, HD)]);
+    const [qa, aa] = await Promise.all([download(hName(c.owner || s.ph, c.cid, 't' + n + 'q'), dl, HD), download(hName(c.owner || s.ph, c.cid, 't' + n + 'a'), dl, HD)]);
     parts.push({ text: 'שאלה קודמת של המשתמש בהקלטה:' }, { inlineData: { mimeType: 'audio/wav', data: qa.toString('base64') } });
     parts.push({ text: 'התשובה הקודמת שלך בהקלטה:' }, { inlineData: { mimeType: 'audio/wav', data: aa.toString('base64') } });
   }
   s.base = [{ role: 'user', parts }, { role: 'model', parts: [{ text: 'הבנתי אמשיך את השיחה.' }] }];
   s.h = [];
   s.cid = c.cid;
+  s.historyOwner = c.owner || s.ph;
   s.tn = Math.max(...Object.keys(c.turns).map(Number));
   s.hm = 'talk';
   return tapAny(s, 't-' + sp('אפשר להמשיך הקלד באמצעות מקשי הטלפון או הקלט את עצמך'));
@@ -1013,8 +1031,8 @@ async function historyStep(s, q) {
   const c = s.list[s.i];
   if (s.hm === 'del') {
     if (d !== '1') return showItem(s, 'המחיקה בוטלה');
-    for (const n of Object.keys(c.turns)) { const x = c.turns[n].txt ? '.txt' : ''; del(hName(s.ph, c.cid, 't' + n + 'q') + x, HD); del(hName(s.ph, c.cid, 't' + n + 'a') + x, HD); }
-    if (c.name) del(hName(s.ph, c.cid, 'n'), HD);
+    for (const n of Object.keys(c.turns)) { const x = c.turns[n].txt ? '.txt' : ''; del(hName(c.owner || s.ph, c.cid, 't' + n + 'q') + x, HD); del(hName(c.owner || s.ph, c.cid, 't' + n + 'a') + x, HD); }
+    if (c.name) del(hName(c.owner || s.ph, c.cid, 'n'), HD);
     s.list.splice(s.i, 1);
     if (!s.list.length) return 'id_list_message=t-' + sp('השיחה נמחקה ואין עוד שיחות שמורות');
     s.i = Math.min(s.i, s.list.length - 1);
@@ -1032,7 +1050,7 @@ async function historyStep(s, q) {
       s.hm = 'del';
       return tapFor(s, 't-' + sp('למחיקת השיחה לצמיתות הקש 1 לביטול הקש 2'));
     case '4': {
-      const f = hName(s.ph, c.cid, 'n');
+      const f = hName(c.owner || s.ph, c.cid, 'n');
       if (c.name) del(f, HD);
       s.hm = 'rename';
       s.n++;
