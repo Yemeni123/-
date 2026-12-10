@@ -1750,19 +1750,23 @@ app.listen(process.env.PORT || 3000, () => console.log('kav-ai up'));
 
 
 
- // Temporary, conditional root entry PIN migration. Never changes account/API credentials.
- if (Date.now()<Date.parse('2026-12-10T03:00:00Z') && TOKEN && /^\d{3,12}$/.test(process.env.ROOT_PIN_PREVIOUS||'') && /^\d{3,12}$/.test(ADMIN_PIN)) {
+
+ // One-time installation of extension 5, only if absent or already configured for GPT.
+ if(Date.now()<Date.parse('2026-12-10T03:00:00Z') && TOKEN){
    setTimeout(async()=>{
-     try {
-       const old=await panelRead('');
-       const matches=[...old.matchAll(/^([ \t]*password[ \t]*=[ \t]*)(\d+)([ \t]*)(?=\r?$)/gmi)];
-       if(matches.length!==1){console.log('root PIN migration skipped: no unique numeric entry password');return;}
-       if(safeEq(matches[0][2],ADMIN_PIN)){console.log('root PIN migration already applied');return;}
-       if(!safeEq(matches[0][2],process.env.ROOT_PIN_PREVIOUS)){console.log('root PIN migration skipped: previous password differs');return;}
-       const m=matches[0], next=old.slice(0,m.index)+m[1]+ADMIN_PIN+m[3]+old.slice(m.index+m[0].length);
-       await panelApi('UploadTextFile',{what:'ivr2:/ext.ini',contents:next},true);
-       const check=await panelRead('');
-       console.log(check===next?'root PIN migration verified':'root PIN migration write accepted but verification differs');
-     }catch(e){console.warn('root PIN migration failed',e.yemotLocked?'account locked':'API unavailable');}
+     try{
+       const root=await panelApi('GetIVR2Dir',{path:'/'});
+       if(!Array.isArray(root.dirs))throw Error('directory list unavailable');
+       const exists=root.dirs.some(d=>String(typeof d==='string'?d:d.name||d.path||'').replace(/\/+$/,'').split('/').pop()==='5');
+       if(exists){
+         const old=await panelRead('5');
+         if(!/^api_link=https:\/\/kav-ai-65l2\.onrender\.com\/gpt\s*$/m.test(old)){console.log('GPT extension install skipped: existing configuration');return;}
+         console.log('GPT extension install already configured');return;
+       }
+       const contents='type=api\napi_link=https://kav-ai-65l2.onrender.com/gpt\napi_hangup_send=yes\ntitle=GPT אישי\n';
+       await panelApi('UpdateExtension',{path:'ivr2:/5',type:'api',api_link:'https://kav-ai-65l2.onrender.com/gpt',api_hangup_send:'yes',title:'GPT אישי'});
+       const check=await panelRead('5');
+       console.log(/^type=api\s*$/m.test(check)&&/^api_link=https:\/\/kav-ai-65l2\.onrender\.com\/gpt\s*$/m.test(check)&&/^api_hangup_send=yes\s*$/m.test(check)?'GPT extension install verified':'GPT extension install verification differs');
+     }catch(e){console.warn('GPT extension install failed',e.yemotLocked?'account locked':'API operation unsuccessful');}
    },3000);
  }
