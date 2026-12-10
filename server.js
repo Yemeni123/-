@@ -909,8 +909,8 @@ async function saveTurn(s, sv) {
   const dl = Date.now() + 45000;
   for (const [suffix, value] of [['q', sv.qt], ['a', sv.at]]) {
     const name = hName(s.historyOwner || s.ph, cid, 't' + t + suffix);
-    try { await uploadText(name, value, dl, HD); }
-    catch (e) { await uploadText(name, value, Date.now() + 45000, HD); }
+    try { await uploadText(name, value, dl, HIST); }
+    catch (e) { await uploadText(name, value, Date.now() + 45000, HIST); }
   }
   console.log('history turn saved', t);
 }
@@ -921,9 +921,16 @@ function queueHistorySave(s, sv) {
 
 // reads the file list of the history extension and groups the files of this caller into conversations, newest first
 async function histList(ph, deadline) {
-  const r = await http(YM + 'GetIVR2Dir?token=' + encodeURIComponent(TOKEN) + '&path=' + encodeURIComponent('ivr2:' + HD), {}, 10000, deadline);
+  const r = await http(YM + 'GetIVR2Dir?token=' + encodeURIComponent(TOKEN) + '&path=' + encodeURIComponent(HIST), {}, 10000, deadline);
   const j = await r.json().catch(() => ({}));
   if (j.responseStatus !== 'OK') throw new Error('history list failed ' + JSON.stringify(j).slice(0, 120));
+  const files = Array.isArray(j.files) ? j.files : [];
+  const types = {};
+  for (const f of files) {
+    const type = String(f.fileType || '').replace(/[^A-Za-z0-9_]/g, '').slice(0, 24) || 'unknown';
+    types[type] = (types[type] || 0) + 1;
+  }
+  console.log('history directory', { directory: HIST, entries: files.length, types, keys: Object.keys(j) });
   return parseHistoryList(j, ph);
 }
 
@@ -932,7 +939,21 @@ function parseHistoryList(j, ph) {
   const owner = normalizeAdminPhone(ph);
   if (!owner) return [];
   const map = new Map();
-  const txt = JSON.stringify(j);
+  const files = Array.isArray(j.files) ? j.files : [];
+  const names = new Set();
+  for (const f of files) {
+    if (!f || typeof f !== 'object') continue;
+    for (const value of [f.name, f.what]) {
+      if (typeof value !== 'string') continue;
+      let name = value.split('/').pop();
+      if (/^p\d{7,15}c[0-9a-z]{8}(?:t\d+[qa]|n)$/.test(name)) {
+        if (/^(TXT|TEXT)$/i.test(f.fileType)) name += '.txt';
+        else if (/^(WAV|AUDIO)$/i.test(f.fileType)) name += '.wav';
+      }
+      names.add(name);
+    }
+  }
+  const txt = JSON.stringify([...names]);
   const re = /(?<![A-Za-z0-9])p(\d{7,15})c([0-9a-z]{8})(?:t(\d+)([qa])|n)\.(wav|txt)(?![A-Za-z0-9])/g;
   let m, total = 0, matched = 0;
   while ((m = re.exec(txt))) {
@@ -982,7 +1003,7 @@ async function playConv(s) {
     if (c.turns[n].txt) {
       // typed question: no recording, the Yemot voice reads the saved text
       let qt = '', at = '';
-      try { [qt, at] = await Promise.all([downloadText(hName(c.owner || s.ph, c.cid, 't' + n + 'q'), dl, HD), downloadText(hName(c.owner || s.ph, c.cid, 't' + n + 'a'), dl, HD)]); } catch (e) { console.error('history text failed:', e.message); }
+      try { [qt, at] = await Promise.all([downloadText(hName(c.owner || s.ph, c.cid, 't' + n + 'q'), dl, HIST), downloadText(hName(c.owner || s.ph, c.cid, 't' + n + 'a'), dl, HIST)]); } catch (e) { console.error('history text failed:', e.message); }
       msgs.push('t-' + sp('שאלה'), 't-' + (sp(qt) || sp('לא זמין')), 't-' + sp('תשובה'), 't-' + (sp(at) || sp('לא זמין')));
       continue;
     }
@@ -1002,7 +1023,7 @@ async function continueConv(s) {
   const parts = [{ text: 'זה ההקשר משיחה קודמת עם המשתמש. אחריו תגיע שאלה חדשה שלו, והמשך את השיחה בהתאם.' }];
   for (const n of last) {
     if (c.turns[n].txt) {
-      const [qt, at] = await Promise.all([downloadText(hName(c.owner || s.ph, c.cid, 't' + n + 'q'), dl, HD), downloadText(hName(c.owner || s.ph, c.cid, 't' + n + 'a'), dl, HD)]);
+      const [qt, at] = await Promise.all([downloadText(hName(c.owner || s.ph, c.cid, 't' + n + 'q'), dl, HIST), downloadText(hName(c.owner || s.ph, c.cid, 't' + n + 'a'), dl, HIST)]);
       parts.push({ text: 'שאלה קודמת של המשתמש: ' + qt }, { text: 'התשובה הקודמת שלך: ' + at });
       continue;
     }
