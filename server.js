@@ -929,6 +929,7 @@ async function doTurn(s, q, id, T0, typed) {
     const parts = (((a.candidates || [])[0] || {}).content || {}).parts || [];
     let text = parts.filter(p => !p.thought).map(p => p.text || '').join('').trim();
     if (!text) throw new Error('empty answer ' + JSON.stringify((a.promptFeedback || {})).slice(0, 100));
+    if(s.memoryLocal){s.memoryLocal=false;return more('t-'+sp(text));}
     const ctl = parseCtl(text);
     text = ctl.text || 'בסדר';
     if (ctl.ctl.voice === 'male' || ctl.ctl.voice === 'female') s.vc = ctl.ctl.voice;
@@ -1480,6 +1481,67 @@ app.all('/admin', async (req, res) => {
 
 // the history extension: point an API extension of Yemot to https://<your service>/history
 
+
+let gptMemoryBusy=false;
+const gptMemoryPath='ivr2:/5/gpt-memory-v1.txt';
+function gptMemoryKey(){return crypto.createHmac('sha256',TOKEN).update('kav-ai-private-memory-v1').digest();}
+function gptMemorySeal(notes){
+  const iv=crypto.randomBytes(12), c=crypto.createCipheriv('aes-256-gcm',gptMemoryKey(),iv);
+  const data=Buffer.concat([c.update(JSON.stringify(notes),'utf8'),c.final()]);
+  return ['v1',iv.toString('hex'),c.getAuthTag().toString('hex'),data.toString('base64')].join(':');
+}
+function gptMemoryOpen(raw){
+  const [v,iv,tag,data,...rest]=raw.trim().split(':');
+  if(v!=='v1'||rest.length||!/^[a-f0-9]{24}$/.test(iv)||!/^[a-f0-9]{32}$/.test(tag)||!data||data.length>100000)throw Error('invalid memory');
+  const d=crypto.createDecipheriv('aes-256-gcm',gptMemoryKey(),Buffer.from(iv,'hex'));
+  d.setAuthTag(Buffer.from(tag,'hex'));
+  const notes=JSON.parse(Buffer.concat([d.update(Buffer.from(data,'base64')),d.final()]).toString('utf8'));
+  if(!Array.isArray(notes)||notes.length>30||notes.some(n=>typeof n!=='string'||n.length>300))throw Error('invalid notes');
+  return notes;
+}
+async function gptMemoryRead(deadline){
+  const r=await http(YM+'GetTextFile',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({token:TOKEN,what:gptMemoryPath})},8000,deadline);
+  const j=await r.json();
+  if(r.ok&&j.responseStatus==='OK'&&typeof j.contents==='string')return gptMemoryOpen(j.contents);
+  if(j.responseStatus==='ERROR'&&/^(?:file (?:does not exist|not found|is not exists|not exists)|(?:the )?file does not exist)[.!]?$/i.test(String(j.message||'').trim()))return null;
+  console.warn('GPT memory read unavailable',Number(j.messageCode)||0);
+  throw Error('memory unavailable');
+}
+async function gptMemoryCommand(s,question,deadline){
+  const q=question.trim().replace(/[?!.]+$/,'').trim();
+  const add=q.match(/^(?:זכור|תזכור|שמור בזיכרון)(?: לי)?[\s:]+(.+)$/);
+  const remove=q.match(/^(?:שכח|מחק) (?:פריט|זיכרון) (\d{1,2})$/);
+  const list=/^(?:מה אתה זוכר(?: עליי| עלי)?|הצג זיכרון|תציג זיכרון|מה שמור בזיכרון)$/.test(q);
+  if(!add&&!remove&&!list)return null;
+  if(!s.adminOk||!TOKEN)return 'אין הרשאה';
+  if(gptMemoryBusy)return 'הזיכרון עסוק נסה שוב';
+  gptMemoryBusy=true;
+  try{
+    const notes=(await gptMemoryRead(deadline))||[];
+    if(list)return notes.length?notes.map((n,i)=>'פריט '+(i+1)+' '+n).join(' . ').slice(0,8500):'אין עדיין פריטים בזיכרון';
+    if(add){
+      const note=add[1].replace(/[\u0000-\u001f\u007f]/g,' ').trim();
+      if(note.length>300||notes.length>=30)return 'הזיכרון מוגבל לשלושים פריטים ועד שלוש מאות תווים לפריט';
+      if(/סיסמ[אהות]|קוד (?:אימות|כניסה)|כרטיס אשראי|מפתח API|טוקן/i.test(note))return 'אין לשמור סיסמאות או קודים בזיכרון';
+      if(notes.includes(note))return 'הפריט כבר שמור';
+      notes.push(note);
+    }else{
+      const i=Number(remove[1])-1;
+      if(i<0||i>=notes.length)return 'הפריט לא נמצא';
+      notes.splice(i,1);
+    }
+    const contents=gptMemorySeal(notes);
+    const r=await http(YM+'UploadTextFile',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({token:TOKEN,what:gptMemoryPath,contents})},10000,deadline);
+    const j=await r.json();
+    if(!r.ok||j.responseStatus!=='OK')throw Error('write failed');
+    const check=await gptMemoryRead(deadline);
+    if(JSON.stringify(check)!==JSON.stringify(notes))throw Error('verification failed');
+    console.log('GPT memory write verified');
+    return add?'הפריט נשמר בזיכרון הקבוע':'הפריט הוסר מהזיכרון הפעיל';
+  }catch(e){return 'לא ניתן לאמת את פעולת הזיכרון כרגע. נסה שוב מאוחר יותר';}
+  finally{gptMemoryBusy=false;}
+}
+
 async function personalGpt(s, userPart, typed, deadline) {
   let question = typed;
   if (!question) {
@@ -1487,6 +1549,8 @@ async function personalGpt(s, userPart, typed, deadline) {
     question = (((a.candidates||[])[0]||{}).content?.parts||[]).filter(p=>!p.thought).map(p=>p.text||'').join('').trim();
   }
   if (!question) throw Error('empty transcript');
+  const memoryAnswer=await gptMemoryCommand(s,question,deadline);
+  if(memoryAnswer!==null){s.memoryLocal=true;return {candidates:[{content:{parts:[{text:memoryAnswer.replace(/[\[\]<>#*%]/g,' ')}]}}]};}
   const resultFor=answer=>({candidates:[{content:{parts:[{text:answer+' [[Q:'+question.replace(/[\[\]]/g,'').slice(0,500)+']]'}]}}]});
   if(/^(?:בדוק|מה) (?:את )?מצב (?:השרת|המערכת)[?!. ]*$/.test(question.trim())){
     return resultFor('שרת הקו פעיל ומענה גי פי טי זמין לשיחה זו. חיבור המייל '+(process.env.GMAIL_CLIENT_ID&&process.env.GMAIL_CLIENT_SECRET&&process.env.GMAIL_REFRESH_TOKEN_1?'מוגדר אך לא נבדק':'טרם הוגדר')+'. אין לי כרגע גישה ליומני רנדר או לגיטהאב.');
