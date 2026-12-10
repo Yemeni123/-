@@ -1482,6 +1482,16 @@ async function personalGpt(s, userPart, typed, deadline) {
     question = (((a.candidates||[])[0]||{}).content?.parts||[]).filter(p=>!p.thought).map(p=>p.text||'').join('').trim();
   }
   if (!question) throw Error('empty transcript');
+  const resultFor=answer=>({candidates:[{content:{parts:[{text:answer+' [[Q:'+question.replace(/[\[\]]/g,'').slice(0,500)+']]'}]}}]});
+  if(/^(?:בדוק|מה) (?:את )?מצב (?:השרת|המערכת)[?!. ]*$/.test(question.trim())){
+    return resultFor('שרת הקו פעיל ומענה גי פי טי זמין לשיחה זו. חיבור המייל '+(process.env.GMAIL_CLIENT_ID&&process.env.GMAIL_CLIENT_SECRET&&process.env.GMAIL_REFRESH_TOKEN_1?'מוגדר אך לא נבדק':'טרם הוגדר')+'. אין לי כרגע גישה ליומני רנדר או לגיטהאב.');
+  }
+  const search=question.match(/^(?:חפש|תחפש|בדוק|תבדוק) (?:לי )?באינטרנט\s*[:\-]?\s*(.+)$/);
+  if(search){
+    const r=await webSearch(search[1],'',deadline);
+    return resultFor(r.answer?'לפי החיפוש באינטרנט: '+r.answer:'החיפוש באינטרנט לא הצליח כרגע.');
+  }
+
   const messages=[{role:'system',content:s.sys},...s.h.slice(-8).map(m=>({role:m.role==='model'?'assistant':'user',content:m.parts.map(p=>p.text||'').join(' ')})),{role:'user',content:question}];
   for(let i=0;i<GROQ_KEYS.length;i++){
     const key=GROQ_KEYS[grot++%GROQ_KEYS.length];
@@ -1495,16 +1505,24 @@ async function personalGpt(s, userPart, typed, deadline) {
   }
   throw Error('personal GPT unavailable');
 }
+const gptCallbackKey=TOKEN?crypto.createHmac('sha256',TOKEN).update('kav-ai-gpt-callback-v1').digest('hex'):'';
+let gptFailures=0,gptFailureStart=0,gptBlockedUntil=0;
 app.all('/gpt',async(req,res)=>{
   const q={...req.query,...req.body}, id='gpt-'+idOf(q);
   res.type('text/plain');
   try{
+    if(!gptCallbackKey || !safeEq(String(req.query.gpt_key||''),gptCallbackKey))return res.send('id_list_message=t-'+sp('אין הרשאה'));
     if(q.hangup==='yes'){endCall(id);return res.send('noop=bye');}
     if(!GROQ_KEYS.length||!ADMIN_PHONE||!/^\d{3,12}$/.test(ADMIN_PIN)||normalizeAdminPhone(phoneOf(q))!==ADMIN_PHONE||!q.ApiCallId)return res.send('id_list_message=t-'+sp('אין הרשאה או שהשירות לא הוגדר'));
-    const s=calls[id]||(calls[id]=newSession('/5','אתה עוזר אישי בעברית. ענה בקצרה ובבהירות לשיחה טלפונית. אין לך גישה למייל או לחשבונות חיצוניים ואין לך יכולת לבצע בהם פעולות. אל תטען שביצעת פעולה חיצונית. שמור על שפה מכובדת ונקייה.', '',{ph:phoneOf(q),personalGpt:true,adminOk:false}));
+    const s=calls[id]||(calls[id]=newSession('/5','אתה עוזר אישי בעברית. ענה בקצרה ובבהירות לשיחה טלפונית. אין לך גישה למייל או לחשבונות חיצוניים ואין לך יכולת לבצע בהם פעולות. לחיפוש באינטרנט המשתמש יכול להתחיל שאלה במילים חפש באינטרנט. אל תטען שביצעת פעולה חיצונית. שמור על שפה מכובדת ונקייה.', '',{ph:phoneOf(q),personalGpt:true,adminOk:false}));
     s.t=Date.now();
     if(requestedRootByStar(s,q)){endCall(id);return res.send('go_to_folder=/');}
+    if(!s.adminOk && Date.now()<gptBlockedUntil)return res.send('id_list_message=t-'+sp('נסה שוב בעוד חמש דקות'));
     if(!adminAuth(q,s)){
+      if(s.mode==='admin-pin' && q[s.p]!==undefined && String(q[s.p]).trim()){
+        if(Date.now()-gptFailureStart>300000){gptFailures=0;gptFailureStart=Date.now();}
+        if(++gptFailures>=5){gptBlockedUntil=Date.now()+300000;gptFailures=0;endCall(id);return res.send('id_list_message=t-'+sp('נסה שוב בעוד חמש דקות'));}
+      }
       s.n++;s.mode='admin-pin';s.p='P'+s.e+s.n;
       return res.send('read=t-'+sp('הקש קוד אישי ולסיום סולמית')+'='+s.p+',no,12,3,15,No');
     }
@@ -1752,8 +1770,9 @@ app.listen(process.env.PORT || 3000, () => console.log('kav-ai up'));
 
 
 
- // Authorized extension 5 migration: verify a persistent backup before replacing ext.ini.
- if(Date.now()<Date.parse('2026-12-10T03:00:00Z') && TOKEN){
+
+ // Migrate only the previously verified GPT configuration; keep all other settings.
+ if(Date.now()<Date.parse('2026-12-10T03:00:00Z') && gptCallbackKey){
    setTimeout(async()=>{
      try{
        const base='ivr2:/5/';
@@ -1762,18 +1781,15 @@ app.listen(process.env.PORT || 3000, () => console.log('kav-ai up'));
          if(typeof j.contents!=='string')throw Error('invalid file response');
          return j.contents;
        };
-       const write=(name,contents)=>panelApi('UploadTextFile',{what:base+name,contents},true);
        const old=await read('ext.ini');
-       const next='type=api\napi_link=https://kav-ai-65l2.onrender.com/gpt\napi_hangup_send=yes\ntitle=GPT אישי\n';
-       if(old.trim()===next.trim()){console.log('GPT migration already configured');return;}
-       const backup='ext-backup-gpt-'+crypto.createHash('sha256').update(old).digest('hex').slice(0,16)+'.ini';
-       await write(backup,old);
-       if(await read(backup)!==old){console.warn('GPT migration stopped: backup verification failed');return;}
-       console.log('GPT migration backup verified: /5/'+backup);
-       if(await read('ext.ini')!==old){console.warn('GPT migration stopped: concurrent change');return;}
-       await write('ext.ini',next);
-       const check=await read('ext.ini');
-       console.log(check.trim()===next.trim()?'GPT migration verified':'GPT migration verification differs; backup retained');
-     }catch(e){console.warn('GPT migration failed',e.yemotLocked?'account locked':'API operation unsuccessful');}
+       const from='api_link=https://kav-ai-65l2.onrender.com/gpt';
+       const to=from+'?gpt_key='+gptCallbackKey;
+       if(old.split(/\r?\n/).includes(to)){console.log('GPT security migration verified');return;}
+       if(old.split(/\r?\n/).filter(x=>x===from).length!==1){console.warn('GPT security migration stopped: unexpected configuration');return;}
+       const next=old.replace(/^api_link=https:\/\/kav-ai-65l2\.onrender\.com\/gpt(?=\r?$)/m,to);
+       if(next===old||await read('ext.ini')!==old)throw Error('configuration changed');
+       await panelApi('UploadTextFile',{what:base+'ext.ini',contents:next},true);
+       console.log(await read('ext.ini')===next?'GPT security migration verified':'GPT security migration verification differs');
+     }catch(e){console.warn('GPT security migration failed');}
    },3000);
  }
