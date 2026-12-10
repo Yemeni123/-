@@ -693,6 +693,78 @@ app.get('/M1005.wav', (req, res) => {
   res.send(silentPromptWav());
 });
 
+
+ // ---------- private IVR management ----------
+ const panelSecret = String(process.env.IVR_PANEL_PASSWORD || '');
+ let panelFailures = 0, panelBlockedUntil = 0, panelBusy = false;
+ const panelPath = v => {
+   const p = String(v || '').replace(/^\/+|\/+$/g, '');
+   if (p && !/^(?:\d{1,8}|Hash)(?:\/(?:\d{1,8}|Hash)){0,12}$/.test(p)) throw Error('נתיב לא תקין');
+   return p;
+ };
+ const panelApi = async (cmd, args, post = false) => {
+   const params = new URLSearchParams({token:TOKEN,...args});
+   const r = await http(YM + cmd + (post ? '' : '?' + params), post ? {method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:params} : {}, 10000, Date.now()+15000);
+   const j = await r.json().catch(()=>({}));
+   if (!r.ok || j.responseStatus !== 'OK') throw Error('ימות המשיח לא אישרו את הפעולה');
+   return j;
+ };
+ const panelRead = async p => {
+   const j = await panelApi('GetTextFile',{what:'ivr2:'+(p?p+'/':'/')+'ext.ini'});
+   if (typeof j.contents !== 'string') throw Error('לא ניתן לקרוא את קובץ ההגדרות');
+   return j.contents;
+ };
+ const panelHash = v => crypto.createHash('sha256').update(v).digest('hex');
+ app.get('/manage-ivr', (req,res)=>{
+   const nonce=crypto.randomBytes(18).toString('base64');
+   res.set({'Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; script-src 'nonce-"+nonce+"'; style-src 'nonce-"+nonce+"'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'});
+   res.type('html').send('<!doctype html><html lang="he" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ניהול הקו</title><style nonce="'+nonce+'">'+
+   ' *{box-sizing:border-box}body{margin:0;background:#eef2f7;color:#17283c;font:16px Arial}main{max-width:720px;margin:auto;padding:16px}section{background:white;border-radius:16px;padding:16px;margin:12px 0}h1{font-size:26px}h2{font-size:18px}label{display:block;margin:8px 0}input,textarea,select,button{font:inherit;width:100%;padding:12px;border:1px solid #c4ced9;border-radius:10px;margin:4px 0}button{background:#174c87;color:white;border:0;font-weight:bold}button:disabled{opacity:.5}textarea{direction:ltr;min-height:220px;font:14px monospace}pre{white-space:pre-wrap;overflow-wrap:anywhere}#status{white-space:pre-wrap}small{color:#526478} .secondary{background:#e4edf6;color:#174c87}</style><main><h1>ניהול הקו שלי</h1><small>ממשק אישי • ימות המשיח</small><section><label>סיסמת ניהול</label><input id="pw" type="password" autocomplete="off"><label>נתיב שלוחה (ריק = ראשי)</label><input id="dir" placeholder="1/9" dir="ltr"><button id="load">פתח שלוחה</button><button class="secondary" id="up">שלוחה אחת למעלה</button><p id="status" role="status"></p><div id="dirs"></div><pre id="files"></pre></section><section><h2>עריכת הגדרות ext.ini</h2><textarea id="ini" spellcheck="false" disabled></textarea><button id="backup" class="secondary" disabled>הורד גיבוי של ההגדרות המקוריות</button><button id="save" disabled>שמור שינויים</button></section><section><h2>יצירת שלוחה חדשה</h2><input id="child" placeholder="מספר השלוחה" inputmode="numeric"><input id="title" placeholder="שם השלוחה"><select id="kind"><option value="menu">תפריט</option><option value="playfile">השמעת קבצים</option></select><button id="create">צור בתוך השלוחה הנוכחית</button></section><section><h2>העלאת קובץ שמע WAV</h2><input id="audio" type="file" accept=".wav,audio/wav"><button id="upload">העלה קובץ לשלוחה</button><small>עד 5 מגה. אין החלפה אוטומטית של קובץ קיים.</small></section><button class="secondary" id="logout">יציאה וניקוי הסיסמה</button></main><script nonce="'+nonce+'">'+
+   'const $=id=>document.getElementById(id);let loaded=null,busy=false;const status=t=>{$("status").textContent=t};function reset(){loaded=null;$("ini").value="";$("ini").disabled=$("save").disabled=$("backup").disabled=true}async function call(action,extra={}){if(busy)throw Error("פעולה מתבצעת");busy=true;try{const r=await fetch("/manage-ivr/action",{method:"POST",headers:{"Content-Type":"application/json","Authorization":"Bearer "+$("pw").value},body:JSON.stringify({action,dir:$("dir").value,...extra})});const j=await r.json();if(!r.ok)throw Error(j.error||"שגיאה");return j}finally{busy=false}}async function run(fn){try{status("מתבצע...");await fn()}catch(e){status(e.message)}}async function load(){reset();$("dirs").replaceChildren();$("files").textContent="";const j=await call("list");$("dir").value=j.dir;for(const d of j.dirs){const b=document.createElement("button");b.className="secondary";b.textContent="שלוחה "+d;b.onclick=()=>{$("dir").value=(j.dir?j.dir+"/":"")+d;run(load)};$("dirs").append(b)}$("files").textContent=j.files.join("\\n");if(j.ini!==null){loaded=j;$("ini").value=j.ini;$("ini").disabled=$("save").disabled=$("backup").disabled=false}status("השלוחה נטענה")} $("load").onclick=()=>run(load);$("up").onclick=()=>{$("dir").value=$("dir").value.replace(/\\/?[^/]+$/,"");run(load)};$("dir").oninput=reset;$("backup").onclick=()=>{if(!loaded)return;const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([loaded.ini],{type:"text/plain"}));a.download="ext-backup.ini";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};$("save").onclick=()=>{if(!loaded||!confirm("לשמור את השינויים בשלוחה "+(loaded.dir||"/")+"?"))return;run(async()=>{await call("save",{dir:loaded.dir,ini:$("ini").value,hash:loaded.hash});reset();status("השמירה אושרה. פתח מחדש כדי לבדוק.")})};$("create").onclick=()=>{if(!confirm("ליצור שלוחה חדשה?"))return;run(async()=>{await call("create",{child:$("child").value,title:$("title").value,kind:$("kind").value});status("בקשת יצירת השלוחה אושרה")})};$("upload").onclick=()=>{const f=$("audio").files[0];if(!f||f.size>5242880){status("בחר WAV עד 5 מגה");return}if(!confirm("להעלות את "+f.name+"?"))return;run(async()=>{const data=await new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result.split(",")[1]);r.onerror=no;r.readAsDataURL(f)});await call("upload",{name:f.name,data});status("העלאת הקובץ אושרה")})};$("logout").onclick=()=>{reset();$("pw").value="";$("dirs").replaceChildren();$("files").textContent="";status("יצאת")};</script></html>');
+ });
+ app.post('/manage-ivr/action', express.json({limit:'8mb'}), async(req,res)=>{
+   res.set('Cache-Control','no-store');
+   const fail=(status,error)=>res.status(status).json({error});
+   if(panelSecret.length<20 || !TOKEN)return fail(503,'יש להגדיר סיסמת ניהול בשרת');
+   if(Date.now()<panelBlockedUntil)return fail(429,'נסה שוב בעוד מספר דקות');
+   if(!safeEq(req.get('Authorization')||'', 'Bearer '+panelSecret)){
+     if(++panelFailures>=10){panelBlockedUntil=Date.now()+300000;panelFailures=0}
+     return fail(401,'סיסמה שגויה');
+   }
+   panelFailures=0;
+   if(panelBusy)return fail(429,'פעולה אחרת מתבצעת');
+   panelBusy=true;
+   try{
+     const b=req.body||{}, p=panelPath(b.dir), full='ivr2:'+(p?p+'/':'/');
+     const list=()=>panelApi('GetIVR2Dir',{path:p||'/'});
+     const names=a=>Array.isArray(a)?a.map(x=>String(typeof x==='string'?x:x.name||'').split('/').pop()).filter(Boolean):[];
+     if(b.action==='list'){
+       const j=await list();let ini=null;
+       try{ini=await panelRead(p)}catch(e){if(e.yemotLocked)throw e}
+       return res.json({dir:p,dirs:names(j.dirs).filter(x=>/^(?:\d{1,8}|Hash)$/.test(x)),files:[...new Set([...names(j.files),...names(j.ini)])],ini,hash:ini===null?null:panelHash(ini)});
+     }
+     if(b.action==='save'){
+       if(typeof b.ini!=='string'||b.ini.length>50000||!b.ini.trim())throw Error('הגדרות ריקות או ארוכות מדי');
+       const old=await panelRead(p);
+       if(panelHash(old)!==b.hash)throw Error('ההגדרות השתנו. פתח מחדש לפני שמירה');
+       await panelApi('UploadTextFile',{what:full+'ext.ini',contents:b.ini},true);
+     }else if(b.action==='create'){
+       if(!/^\d{1,8}$/.test(b.child)||!['menu','playfile'].includes(b.kind)||typeof b.title!=='string'||b.title.length>100||/[\r\n]/.test(b.title))throw Error('פרטי שלוחה לא תקינים');
+       const j=await list();if(names(j.dirs).includes(b.child))throw Error('השלוחה כבר קיימת');
+       await panelApi('UpdateExtension',{path:full+b.child,type:b.kind,title:b.title});
+     }else if(b.action==='upload'){
+       if(!/^[A-Za-z0-9_-]{1,60}\.wav$/i.test(b.name)||typeof b.data!=='string')throw Error('שם WAV לא תקין');
+       const buf=Buffer.from(b.data,'base64');
+       if(buf.length<44||buf.length>5242880||buf.toString('ascii',0,4)!=='RIFF'||buf.toString('ascii',8,12)!=='WAVE')throw Error('קובץ WAV לא תקין');
+       const j=await list();if(names(j.files).some(n=>n.toLowerCase()===b.name.toLowerCase()))throw Error('קובץ בשם זה כבר קיים');
+       await upload(b.name.slice(0,-4),buf,Date.now()+25000,p?'/'+p:'',8000);
+     }else return fail(400,'פעולה לא מוכרת');
+     console.log('IVR panel operation OK',b.action,p||'/');
+     res.json({ok:true});
+   }catch(e){console.warn('IVR panel operation failed');fail(400,e.yemotLocked?'חשבון ימות המשיח נעול זמנית':String(e.message).includes('token')?'הפעולה נכשלה':String(e.message).slice(0,180))}
+   finally{panelBusy=false}
+ });
+
 app.get('/', (q, r) => { r.set('Access-Control-Allow-Origin', '*'); r.send('ok'); });
 
 // ---------- shared helpers of the call flow ----------
@@ -1636,15 +1708,5 @@ registerMailAccount(1);
 registerMailAccount(2);
 
 app.listen(process.env.PORT || 3000, () => console.log('kav-ai up'));
- // Temporary maintenance: install only the requested silent prompt, no public write endpoint.
- if (Date.now() < Date.parse('2026-12-10T03:00:00Z') && TOKEN) {
-   setTimeout(async () => {
-     try {
-       await upload('M1005', silentPromptWav(), Date.now() + 25000, '/1/9', 8000);
-       console.log('silent prompt install OK: /1/9/M1005.wav');
-     } catch (e) {
-       console.warn('silent prompt install failed', e.yemotLocked ? 'account locked' : 'upload unsuccessful');
-     }
-   }, 3000);
- }
+
 
