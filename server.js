@@ -1647,7 +1647,7 @@ async function mailVaultWrite(a){
 const mailHtml=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function mailPanelPage(res,body){
   res.set({'Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"});
-  return res.type('html').send('<!doctype html><html lang="he" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ניהול Gmail</title><style>body{font:17px system-ui;background:#f1f5f9;color:#172033;margin:0;padding:18px}main{max-width:560px;margin:auto;background:white;border-radius:20px;padding:22px}button,input{font:inherit;padding:12px;border-radius:10px;border:1px solid #cbd5e1;max-width:100%;box-sizing:border-box}button{background:#1459a5;color:white;border:0;cursor:pointer}form{margin:12px 0}article{border-top:1px solid #ddd;padding:12px 0;overflow-wrap:anywhere}a{color:#1459a5}</style><main><h1>חשבונות Gmail</h1><p>שלוחה 5 · גישה לקריאה בלבד</p>'+body+'</main></html>');
+  return res.type('html').send('<!doctype html><html lang="he" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ניהול Gmail</title><style>body{font:17px system-ui;background:#f1f5f9;color:#172033;margin:0;padding:18px}main{max-width:560px;margin:auto;background:white;border-radius:20px;padding:22px}button,input{font:inherit;padding:12px;border-radius:10px;border:1px solid #cbd5e1;max-width:100%;box-sizing:border-box}button{background:#1459a5;color:white;border:0;cursor:pointer}form{margin:12px 0}article{border-top:1px solid #ddd;padding:12px 0;overflow-wrap:anywhere}a{color:#1459a5}</style><main><h1>חשבונות Gmail</h1><p>שלוחה 5 · קריאה ושליחה באישור</p>'+body+'</main></html>');
 }
 function mailPanelSession(req){
   const id=String(req.headers.cookie||'').match(/(?:^|;\s*)kav_mail_session=([a-f0-9]{64})(?:;|$)/)?.[1];
@@ -1680,7 +1680,7 @@ app.post('/gmail-connect/login',(req,res)=>{
 app.post('/gmail-connect/start',(req,res)=>{
   const s=mailPanelSession(req);if(!mailPanelReady()||!mailPanelPost(req,s))return res.sendStatus(403);
   s.state=crypto.randomBytes(32).toString('hex');s.verifier=crypto.randomBytes(48).toString('base64url');s.oauthUntil=Date.now()+600000;
-  const params=new URLSearchParams({client_id:process.env.GMAIL_CLIENT_ID,redirect_uri:mailPanelRedirect,response_type:'code',scope:'https://www.googleapis.com/auth/gmail.readonly',access_type:'offline',prompt:'consent select_account',state:s.state,code_challenge:crypto.createHash('sha256').update(s.verifier).digest('base64url'),code_challenge_method:'S256'});
+  const params=new URLSearchParams({client_id:process.env.GMAIL_CLIENT_ID,redirect_uri:mailPanelRedirect,response_type:'code',scope:'https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send',access_type:'offline',prompt:'consent select_account',state:s.state,code_challenge:crypto.createHash('sha256').update(s.verifier).digest('base64url'),code_challenge_method:'S256'});
   res.set('Cache-Control','no-store');return res.redirect('https://accounts.google.com/o/oauth2/v2/auth?'+params);
 });
 app.get('/gmail-connect/callback',async(req,res)=>{
@@ -1720,7 +1720,7 @@ async function gptMailAccounts(){
   const vault=await mailVaultRead();
   return Array.from({length:20},(_,i)=>i+1).filter(n=>vault.some(x=>x.n===n)||process.env['GMAIL_REFRESH_TOKEN_'+n]&&(process.env['GMAIL_CLIENT_ID_'+n]||process.env.GMAIL_CLIENT_ID)&&(process.env['GMAIL_CLIENT_SECRET_'+n]||process.env.GMAIL_CLIENT_SECRET));
 }
-async function gptMailGet(n,endpoint,deadline){
+async function gptMailGet(n,endpoint,deadline,body){
   let cached=gptMailTokens.get(n);
   if(!cached||cached.until<Date.now()){
     const entry=(await mailVaultRead()).find(x=>x.n===n);
@@ -1728,11 +1728,84 @@ async function gptMailGet(n,endpoint,deadline){
     const j=await r.json();if(!r.ok||!j.access_token)throw Error('mail authorization failed');
     cached={token:j.access_token,until:Date.now()+Math.max(0,Number(j.expires_in||3600)-60)*1000};gptMailTokens.set(n,cached);
   }
-  const r=await http('https://gmail.googleapis.com/gmail/v1/users/me/'+endpoint,{headers:{Authorization:'Bearer '+cached.token}},8000,deadline);
+  const r=await http('https://gmail.googleapis.com/gmail/v1/users/me/'+endpoint,body?{method:'POST',headers:{Authorization:'Bearer '+cached.token,'Content-Type':'application/json'},body:JSON.stringify(body)}:{headers:{Authorization:'Bearer '+cached.token}},8000,deadline);
   if(!r.ok){if(r.status===401)gptMailTokens.delete(n);throw Error('mail read failed');}
   return r.json();
 }
+
+const gptMailClean=t=>String(t||'').replace(/[\u0000-\u001f\u007f<>#*%[\]]/g,' ').replace(/\s+/g,' ').trim();
+const gptMailHeader=(m,k)=>String(m.payload?.headers?.find(h=>String(h.name).toLowerCase()===k.toLowerCase())?.value||'');
+const gptMailAddress=t=>{const v=String(t||'').trim();const m=v.match(/<([^<>]+)>$/);const a=m?m[1]:v;return /^[A-Za-z0-9.!#$%&'*+/=?^_~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(a)&&a.length<=254?a:null;};
+function gptMailBody(p){
+  if(!p||p.filename||p.body?.attachmentId)return '';
+  if(p.mimeType==='text/plain'&&p.body?.data)return Buffer.from(p.body.data,'base64url').toString('utf8');
+  if(p.mimeType==='multipart/alternative'){const plain=(p.parts||[]).map(gptMailBody).find(Boolean);return plain||'';}
+  if(Array.isArray(p.parts))return p.parts.map(gptMailBody).filter(Boolean).join('\n');
+  return '';
+}
+function gptMailPage(s){
+  const x=s.gptMailRead;
+  if(!x)return 'אין הודעה פתוחה';
+  const chunk=x.body.slice(x.offset,x.offset+900);x.offset+=chunk.length;
+  return gptMailClean(chunk)+(x.offset<x.body.length?' . להמשך אמור המשך קריאת מייל':' . סוף ההודעה');
+}
+async function gptMailAdvanced(s,question,deadline){
+  const q=question.trim(),cmd=q.replace(/[?!.]+$/,'').trim();
+  if(!s.adminOk)return null;
+  if(s.gptMailDraft&&s.gptMailDraft.until<Date.now())s.gptMailDraft=null;
+  if(cmd==='בטל שליחת מייל'){s.gptMailDraft=null;return 'הטיוטה בוטלה';}
+  if(cmd==='אשר שליחת מייל'){
+    const d=s.gptMailDraft;s.gptMailDraft=null;
+    if(!d)return 'אין טיוטה תקפה לאישור';
+    try{
+      if(!(await gptMailAccounts()).includes(d.n))return 'החשבון אינו מחובר';
+      const profile=await gptMailGet(d.n,'profile',deadline);
+      if(profile.emailAddress!==d.from)return 'החשבון השתנה. צור טיוטה חדשה';
+      const subject='=?UTF-8?B?'+Buffer.from(d.subject).toString('base64')+'?=';
+      const headers=['From: '+d.from,'To: '+d.to,'Subject: '+subject,'MIME-Version: 1.0','Content-Type: text/plain; charset=UTF-8','Content-Transfer-Encoding: base64'];
+      if(d.messageId)headers.push('In-Reply-To: '+d.messageId,'References: '+d.messageId);
+      const raw=Buffer.from(headers.join('\r\n')+'\r\n\r\n'+Buffer.from(d.body).toString('base64').match(/.{1,76}/g).join('\r\n')).toString('base64url');
+      const j=await gptMailGet(d.n,'messages/send',deadline,{raw,...(d.threadId?{threadId:d.threadId}:{})});
+      return j.id?'המייל נשלח בהצלחה':'לא התקבל אישור שליחה. בדוק בתיקיית נשלחו לפני ניסיון נוסף';
+    }catch(e){return 'לא התקבל אישור שליחה. בדוק בתיקיית נשלחו ובהרשאות החשבון לפני ניסיון נוסף';}
+  }
+  if(cmd==='המשך קריאת מייל')return gptMailPage(s);
+  const read=cmd.match(/^(?:קרא|הקרא)(?: לי)? (?:את )?(?:המייל|ההודעה) (?:האחרונ[הון]|מספר (\d{1,2})) בחשבון (\d{1,2})$/);
+  const send=q.match(/^שלח מייל מחשבון (\d{1,2}) אל (\S+) נושא (.+?) תוכן ([\s\S]+)$/);
+  const reply=q.match(/^השב למייל תוכן ([\s\S]+)$/);
+  if(!read&&!send&&!reply){
+    if(/^(?:שלח|תשלח|השב|ענה|תגיב|אשר|בטל).*(?:מייל|הודעה)/.test(cmd))return 'לשליחה אמור שלח מייל מחשבון מספר אל כתובת מייל נושא ואז תוכן. למענה אמור השב למייל תוכן אחרי קריאת הודעה';
+    return null;
+  }
+  s.gptMailDraft=null;
+  try{
+    if(read){
+      const n=Number(read[2]),i=Number(read[1]||1);
+      if(i<1||i>20||!(await gptMailAccounts()).includes(n))return 'חשבון או מספר הודעה לא תקין';
+      const list=await gptMailGet(n,'messages?maxResults=20&q=in%3Ainbox',deadline);
+      const id=list.messages?.[i-1]?.id;if(!id||!/^[a-zA-Z0-9_-]+$/.test(id))return 'ההודעה לא נמצאה';
+      const m=await gptMailGet(n,'messages/'+id+'?format=full',deadline);
+      const body=gptMailBody(m.payload);
+      s.gptMailRead={n,id,body:body.slice(0,100000),offset:0,subject:gptMailHeader(m,'Subject'),to:gptMailAddress(gptMailHeader(m,'Reply-To')||gptMailHeader(m,'From')),messageId:gptMailHeader(m,'Message-ID'),threadId:m.threadId};
+      return 'מאת '+gptMailClean(gptMailHeader(m,'From'))+' . נושא '+gptMailClean(s.gptMailRead.subject)+' . '+(body?gptMailPage(s):'אין גרסת טקסט רגיל זמינה להקראה');
+    }
+    const x=s.gptMailRead;
+    if(reply&&!x)return 'קרא תחילה את ההודעה שאליה תרצה להשיב';
+    const n=send?Number(send[1]):x.n,to=send?gptMailAddress(send[2]):x.to;
+    const subject=send?send[3].trim():('Re: '+x.subject.replace(/^Re:\s*/i,''));
+    const body=(send?send[4]:reply[1]).trim();
+    if(!to||!subject||subject.length>160||/[\r\n]/.test(subject)||!body||body.length>3000)return 'כתובת הנמען או תוכן הטיוטה אינם תקינים';
+    if(!(await gptMailAccounts()).includes(n))return 'החשבון אינו מחובר';
+    const p=await gptMailGet(n,'profile',deadline),from=gptMailAddress(p.emailAddress);
+    if(!from)return 'לא ניתן לזהות את החשבון';
+    if(reply&&(!/^<[^<>\s]+>$/.test(x.messageId)||!/^[a-zA-Z0-9_-]+$/.test(x.threadId||'')))return 'לא ניתן לזהות את שרשור ההודעה בבטחה';
+    s.gptMailDraft={n,from,to,subject,body,until:Date.now()+180000,...(reply?{messageId:x.messageId,threadId:x.threadId}:{})};
+    return 'טיוטה בלבד. מחשבון '+n+' '+gptMailClean(from)+' אל '+gptMailClean(to)+' . נושא '+gptMailClean(subject)+' . תוכן '+gptMailClean(body)+' . לשליחה אמור אשר שליחת מייל. לביטול אמור בטל שליחת מייל';
+  }catch(e){return 'פעולת המייל לא הצליחה. בדוק את החיבור וההרשאות';}
+}
+
 async function gptMailCommand(s,question,deadline){
+  const advanced=await gptMailAdvanced(s,question,deadline);if(advanced!==null)return advanced;
   const q=question.trim().replace(/[?!.]+$/,'').trim();
   const m=q.match(/^(?:בדוק|תבדוק|קרא לי|הקרא לי|הצג|תציג|כמה יש)\s+(?:את\s+)?(?:הודעות|מיילים)(?:\s+(חדשות|חדשים|אחרונות|אחרונים|שלא נקראו))?\s+(?:בכל החשבונות(?: שלי)?|בחשבון\s+(\d{1,2}|הראשון|השני|השלישי|הרביעי|החמישי))$/);
   if(!m)return null;
