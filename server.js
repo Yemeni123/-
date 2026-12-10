@@ -966,6 +966,11 @@ async function doTurn(s, q, id, T0, typed) {
     console.log(id, 'turn', s.n, typed ? 'ok (typed)' : 'ok', 'gemini', t2 - t1, 'ms tts', t3 - t2, 'ms total', Date.now() - T0, 'ms');
     // Use native playback controls only for main extension audio answers.
     // Keep files in their existing unique paths; never put callers' answers in a shared playback folder.
+    if (s.personalGpt && gptPlaybackReady && s.d === '/5' && !media) {
+      s.mode = 'answer-playback';
+      s.p = '';
+      return 'go_to_folder_and_play=/5/9,/5/' + rn + ',0';
+    }
     if (ANSWER_PLAYBACK && s.mainAnswerPlayback && s.d === '/1' && !media) {
       s.mode = 'answer-playback';
       s.p = '';
@@ -1534,6 +1539,7 @@ app.all('/gpt',async(req,res)=>{
       s.n++;s.mode='admin-pin';s.p='P'+s.e+s.n;
       return res.send('read=t-'+sp('הקש קוד אישי ולסיום סולמית')+'='+s.p+',no,12,3,15,No');
     }
+    if(s.mode==='answer-playback' && !s.job)return res.send(tapAny(s,'t-'+KB_MORE));
     if(!s.mode)return res.send(tapAny(s,'t-'+sp('שלום הגעת לגי פי טי האישי להקלטה הקש אחת')));
     return res.send(await turnStep(s,q,id,Date.now()));
   }catch(e){console.warn('personal GPT route failed');return res.send('id_list_message=t-'+ERR);}
@@ -1779,3 +1785,27 @@ app.listen(process.env.PORT || 3000, () => console.log('kav-ai up'));
 
 
 
+
+let gptPlaybackReady=false;
+const gptPlaybackIni='type=playfile\ntitle=השמעת תשובת הבינה\ncontrol_play5=wait\ncontrol_play_wait_time_minus=0\ncontrol_play#=restart\ncontrol_play_wait_time_max=600\nplayfile_end_goto=/5\nplayfile_error_goto=/5\n';
+async function initGptPlayback(){
+  try{
+    const dir=await panelApi('GetIVR2Dir',{path:'5'});
+    if(!Array.isArray(dir.dirs))throw Error('unknown directory listing');
+    const matches=dir.dirs.filter(d=>{const n=typeof d==='string'?d:String(d.name||d.what||d.path||'');return n.replace(/\/+$/,'').split('/').pop()==='9';});
+    const read=async()=>{const j=await panelApi('GetTextFile',{what:'ivr2:/5/9/ext.ini'});return j.contents;};
+    if(matches.length){
+      if(await read()!==gptPlaybackIni){console.warn('GPT playback setup stopped: existing extension differs');return;}
+    }else{
+      if(dir.dirs.some(d=>typeof d!=='string'&&!d.name&&!d.what&&!d.path)){console.warn('GPT playback setup stopped: unknown directory entries');return;}
+      if(Date.now()>Date.parse('2026-12-10T04:00:00Z'))return;
+      await panelApi('UpdateExtension',{path:'5/9',type:'playfile'});
+      const current=await read();
+      if(typeof current!=='string'||current.split(/\r?\n/).some(l=>l.trim()&&!/^(type=playfile|title=)$/.test(l.trim()))){console.warn('GPT playback setup stopped: unexpected new extension settings');return;}
+      await panelApi('UploadTextFile',{what:'ivr2:/5/9/ext.ini',contents:gptPlaybackIni},true);
+    }
+    gptPlaybackReady=(await read())===gptPlaybackIni;
+    console.log('GPT playback setup',gptPlaybackReady?'verified':'not verified');
+  }catch(e){console.warn('GPT playback setup failed');}
+}
+setTimeout(initGptPlayback,3000);
