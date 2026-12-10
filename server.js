@@ -1491,6 +1491,29 @@ async function personalGpt(s, userPart, typed, deadline) {
   if(/^(?:בדוק|מה) (?:את )?מצב (?:השרת|המערכת)[?!. ]*$/.test(question.trim())){
     return resultFor('שרת הקו פעיל ומענה גי פי טי זמין לשיחה זו. חיבור המייל '+(process.env.GMAIL_CLIENT_ID&&process.env.GMAIL_CLIENT_SECRET&&process.env.GMAIL_REFRESH_TOKEN_1?'מוגדר אך לא נבדק':'טרם הוגדר')+'. אין לי כרגע גישה ליומני רנדר או לגיטהאב.');
   }
+  const command=question.trim().replace(/[?!.]+$/,'').trim();
+  if(/^(?:בדוק|תבדוק|מה מצב|האם מחובר|האם מחוברים|מצב)\s+(?:את\s+)?(?:המייל|הדואר|חשבונות המייל|חיבור המייל)$/.test(command)){
+    const configured=!!(process.env.GMAIL_CLIENT_ID&&process.env.GMAIL_CLIENT_SECRET);
+    return resultFor([1,2].map(n=>'חשבון '+n+': '+(configured&&process.env['GMAIL_REFRESH_TOKEN_'+n]?'הוגדר, טרם נבדקה הרשאת גישה':'עדיין לא חובר')).join('. '));
+  }
+  const extension=command.match(/^(?:בדוק|תבדוק|מה מצב|מה סוג)\s+(?:את\s+)?שלוחה\s+([0-9]{1,3}(?:\/[0-9]{1,3}){0,3})$/);
+  const listExtensions=/^(?:הצג|תציג|מנה|תן לי|מהן|איזה|אילו)\s+(?:את\s+)?(?:רשימת\s+)?(?:השלוחות|שלוחות)(?:\s+(?:במערכת|יש במערכת|יש לי))?$/.test(command);
+  if(extension||listExtensions){
+    if(!s.adminOk)return resultFor('אין הרשאה');
+    try{
+      if(extension){
+        const path=extension[1];
+        const j=await panelApi('GetTextFile',{what:'ivr2:/'+path+'/ext.ini'});
+        const m=typeof j.contents==='string'&&j.contents.match(/^type=([a-zA-Z0-9_]{1,40})\s*$/m);
+        const names={api:'חיבור לשרת',menu:'תפריט',playfile:'השמעת קבצים',record:'הקלטה'};
+        return resultFor(m?'שלוחה '+path+' קיימת. סוג השלוחה '+(names[m[1]]||m[1]):'לא ניתן לזהות את סוג השלוחה');
+      }
+      const j=await panelApi('GetIVR2Dir',{path:'/'});
+      if(!Array.isArray(j.dirs))return resultFor('לא ניתן לקרוא את רשימת השלוחות');
+      const nums=[...new Set(j.dirs.map(d=>String(typeof d==='string'?d:d.name||d.what||d.path||'').replace(/\/+$/,'').split('/').pop()).filter(n=>/^\d{1,8}$/.test(n)))].sort((a,b)=>Number(a)-Number(b));
+      return resultFor(nums.length?'השלוחות הראשיות הן '+nums.slice(0,40).join(', ')+(nums.length>40?' ועוד שלוחות נוספות':''):'לא זוהו שלוחות ממוספרות ברשימה');
+    }catch(e){return resultFor('לא ניתן לבדוק את השלוחות כרגע');}
+  }
   const search=question.match(/^(?:חפש|תחפש|בדוק|תבדוק) (?:לי )?באינטרנט\s*[:\-]?\s*(.+)$/);
   if(search){
     const r=await webSearch(search[1],'',deadline);
@@ -1511,6 +1534,7 @@ async function personalGpt(s, userPart, typed, deadline) {
         const answer=String(m?.content||'').replace(/【[^】]*】/g,'').trim();
         if(answer){
           console.log('GPT automatic search mode',autoSearch?'available':'fallback');
+          if(autoSearch)console.log('GPT search execution metadata',Array.isArray(m?.executed_tools)?m.executed_tools.some(t=>t.type==='browser_search'||t.name==='browser_search')?'browser search reported':'no browser search reported':'not supplied');
           return resultFor(answer);
         }
       }catch(e){if(isBudget(e))throw e;}
