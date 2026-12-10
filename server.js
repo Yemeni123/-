@@ -1610,6 +1610,53 @@ async function gptMemorySynthesis(s,question,draft,context,deadline){
   }catch(e){return draft;}
 }
 
+
+const gptMailTokens=new Map();
+function gptMailAccounts(){
+  return Array.from({length:20},(_,i)=>i+1).filter(n=>process.env['GMAIL_REFRESH_TOKEN_'+n]&&(process.env['GMAIL_CLIENT_ID_'+n]||process.env.GMAIL_CLIENT_ID)&&(process.env['GMAIL_CLIENT_SECRET_'+n]||process.env.GMAIL_CLIENT_SECRET));
+}
+async function gptMailGet(n,endpoint,deadline){
+  let cached=gptMailTokens.get(n);
+  if(!cached||cached.until<Date.now()){
+    const r=await http('https://oauth2.googleapis.com/token',{method:'POST',body:new URLSearchParams({client_id:process.env['GMAIL_CLIENT_ID_'+n]||process.env.GMAIL_CLIENT_ID,client_secret:process.env['GMAIL_CLIENT_SECRET_'+n]||process.env.GMAIL_CLIENT_SECRET,refresh_token:process.env['GMAIL_REFRESH_TOKEN_'+n],grant_type:'refresh_token'})},8000,deadline);
+    const j=await r.json();if(!r.ok||!j.access_token)throw Error('mail authorization failed');
+    cached={token:j.access_token,until:Date.now()+Math.max(0,Number(j.expires_in||3600)-60)*1000};gptMailTokens.set(n,cached);
+  }
+  const r=await http('https://gmail.googleapis.com/gmail/v1/users/me/'+endpoint,{headers:{Authorization:'Bearer '+cached.token}},8000,deadline);
+  if(!r.ok){if(r.status===401)gptMailTokens.delete(n);throw Error('mail read failed');}
+  return r.json();
+}
+async function gptMailCommand(s,question,deadline){
+  const q=question.trim().replace(/[?!.]+$/,'').trim();
+  const m=q.match(/^(?:בדוק|תבדוק|קרא לי|הקרא לי|הצג|תציג|כמה יש)\s+(?:את\s+)?(?:הודעות|מיילים)(?:\s+(חדשות|חדשים|אחרונות|אחרונים|שלא נקראו))?\s+(?:בכל החשבונות(?: שלי)?|בחשבון\s+(\d{1,2}|הראשון|השני|השלישי|הרביעי|החמישי))$/);
+  if(!m)return null;
+  if(!s.adminOk)return 'אין הרשאה';
+  const accounts=gptMailAccounts();
+  if(!accounts.length)return 'עדיין לא חוברו חשבונות מייל';
+  const names={'הראשון':1,'השני':2,'השלישי':3,'הרביעי':4,'החמישי':5};
+  const chosen=m[2]?[names[m[2]]||Number(m[2])]:accounts;
+  const unread=!m[1]||/חדש|שלא/.test(m[1]);
+  const results=[];
+  for(let i=0;i<chosen.length;i+=3){
+    const batch=await Promise.all(chosen.slice(i,i+3).map(async n=>{
+      if(!accounts.includes(n))return 'חשבון '+n+' לא חובר';
+      try{
+        const j=await gptMailGet(n,'messages?'+new URLSearchParams({maxResults:'3',...(unread?{q:'is:unread'}:{})}),deadline);
+        const messages=Array.isArray(j.messages)?j.messages:[];
+        if(!messages.length)return 'חשבון '+n+' אין הודעות מתאימות';
+        const subjects=await Promise.all(messages.slice(0,3).map(async x=>{
+          if(!/^[a-zA-Z0-9_-]+$/.test(x.id))return '';
+          const msg=await gptMailGet(n,'messages/'+x.id+'?format=metadata&metadataHeaders=Subject',deadline);
+          return String(msg.payload?.headers?.find(h=>h.name.toLowerCase()==='subject')?.value||'ללא נושא').replace(/[\u0000-\u001f\u007f<>#*%[\]]/g,' ').slice(0,160);
+        }));
+        return 'חשבון '+n+' נושאי ההודעות '+subjects.filter(Boolean).join(' . ');
+      }catch(e){return 'חשבון '+n+' לא ניתן לקרוא כרגע';}
+    }));
+    results.push(...batch);
+  }
+  return results.join(' . ').slice(0,3500);
+}
+
 async function personalGpt(s, userPart, typed, deadline) {
   let question = typed;
   if (!question) {
@@ -1617,6 +1664,8 @@ async function personalGpt(s, userPart, typed, deadline) {
     question = (((a.candidates||[])[0]||{}).content?.parts||[]).filter(p=>!p.thought).map(p=>p.text||'').join('').trim();
   }
   if (!question) throw Error('empty transcript');
+  const mailAnswer=await gptMailCommand(s,question,deadline);
+  if(mailAnswer!==null){s.memoryLocal=true;return {candidates:[{content:{parts:[{text:mailAnswer}]}}]};}
   const memoryAnswer=await gptMemoryCommand(s,question,deadline);
   if(memoryAnswer!==null){s.gptMemoryPrefetch=null;s.memoryLocal=true;return {candidates:[{content:{parts:[{text:memoryAnswer.replace(/[\[\]<>#*%]/g,' ')}]}}]};}
   const resultFor=answer=>({candidates:[{content:{parts:[{text:answer+' [[Q:'+question.replace(/[\[\]]/g,'').slice(0,500)+']]'}]}}]});
@@ -1625,8 +1674,8 @@ async function personalGpt(s, userPart, typed, deadline) {
   }
   const command=question.trim().replace(/[?!.]+$/,'').trim();
   if(/^(?:בדוק|תבדוק|מה מצב|האם מחובר|האם מחוברים|מצב)\s+(?:את\s+)?(?:המייל|הדואר|חשבונות המייל|חיבור המייל)$/.test(command)){
-    const configured=!!(process.env.GMAIL_CLIENT_ID&&process.env.GMAIL_CLIENT_SECRET);
-    return resultFor([1,2].map(n=>'חשבון '+n+': '+(configured&&process.env['GMAIL_REFRESH_TOKEN_'+n]?'הוגדר, טרם נבדקה הרשאת גישה':'עדיין לא חובר')).join('. '));
+    const accounts=gptMailAccounts();
+    return resultFor(accounts.length?'הוגדרו '+accounts.length+' חשבונות: '+accounts.join(', ')+'. ההרשאות ייבדקו בעת הקריאה':'עדיין לא חוברו חשבונות מייל');
   }
   const extension=command.match(/^(?:בדוק|תבדוק|מה מצב|מה סוג)\s+(?:את\s+)?שלוחה\s+([0-9]{1,3}(?:\/[0-9]{1,3}){0,3})$/);
   const listExtensions=/^(?:הצג|תציג|מנה|תן לי|מהן|איזה|אילו)\s+(?:את\s+)?(?:רשימת\s+)?(?:השלוחות|שלוחות)(?:\s+(?:במערכת|יש במערכת|יש לי))?$/.test(command);
