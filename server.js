@@ -101,6 +101,8 @@ const isBudget = e => !!(e && e.budget);
 const rot = { text: 0, tts: 0 };
 const RETRY_STATUS = [429, 500, 502, 503, 504];
 const calls = {};
+// Opt-in only after the dedicated playfile extension is configured and tested.
+const ANSWER_PLAYBACK = process.env.ANSWER_PLAYBACK === 'yes';
 
 // drop state of calls that never sent hangup
 setInterval(() => {
@@ -874,6 +876,13 @@ async function doTurn(s, q, id, T0, typed) {
     await upload(rn, pcm, deadline, s.d);
     s.r = rn;
     console.log(id, 'turn', s.n, typed ? 'ok (typed)' : 'ok', 'gemini', t2 - t1, 'ms tts', t3 - t2, 'ms total', Date.now() - T0, 'ms');
+    // Use native playback controls only for main extension audio answers.
+    // Keep files in their existing unique paths; never put callers' answers in a shared playback folder.
+    if (ANSWER_PLAYBACK && s.mainAnswerPlayback && s.d === '/1' && !media) {
+      s.mode = 'answer-playback';
+      s.p = '';
+      return 'go_to_folder_and_play=/1/9,/1/' + rn + ',0';
+    }
     return more('f-' + s.d + '/' + rn + tail);
   } catch (e) {
     console.error(id, 'turn', s.n, 'failed after', Date.now() - T0, 'ms:', e.message, e.stderr ? '| ' + String(e.stderr).replace(/\s+/g, ' ') : '');
@@ -1236,7 +1245,12 @@ app.all(['/yemot', '/yemot/:e'], async (req, res) => {
 
     const s = calls[id] || (calls[id] = newSession(ext.d, ext.sys, ext.g, { ph: phoneOf(q) }));
     s.saveHistory = true;
+    s.mainAnswerPlayback = true;
     s.t = Date.now();
+    if (s.mode === 'answer-playback' && !s.job) {
+      s.mainAnswerPlayback = true;
+      return res.send(tapAny(s, 't-' + KB_MORE));
+    }
     if (requestedRootByStar(s, q)) { endCall(id); return res.send('go_to_folder=/'); }
 
     // first request of the call: the opening message, then the line waits for typing or for silence (recording)
@@ -1284,6 +1298,7 @@ app.all('/admin', async (req, res) => {
     if (normalizeAdminPhone(phoneOf(q)) !== ADMIN_PHONE) return res.send('id_list_message=t-' + sp('אין הרשאה לכניסה לשלוחה זו'));
     const s = calls[id] || (calls[id] = newSession(EXT_FIRST.d, ADMIN_SYS, sp('שלום הגעת למצב ניהול קולי'), { ph: phoneOf(q), adminOk: false }));
     s.saveHistory = false;
+    s.mainAnswerPlayback = false;
     s.t = Date.now();
     if (requestedRootByStar(s, q)) { endCall(id); return res.send('go_to_folder=/'); }
     if (!adminAuth(q, s)) {
@@ -1322,6 +1337,7 @@ app.all('/history', async (req, res) => {
     if (!s.hm) console.log(id, 'history start, params:', Object.keys(q).join(','));
 
     if (s.hm === 'talk') {
+      s.mainAnswerPlayback = false;
       s.saveHistory = true;
       const out = await turnStep(s, q, id, T0);
       res.send(out);
