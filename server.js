@@ -813,7 +813,7 @@ const kbAsk = (s, pre) => {
   s.n++;
   s.mode = 'type';
   s.p = 'K' + s.e + s.n;
-  return 'read=' + (pre || 't-' + sp('המשך להקליד')) + '=' + s.p + ',no,200,1,30,NO';
+  return 'read=' + (pre || 't-' + sp('המשך להקליד')) + '=' + s.p + ',no,200,1,30,NO,,,,,,,,,no';
 };
 // Convert continuous multi-tap input into Hebrew. Yemot may return * as a dot.
 function kbDecode(raw) {
