@@ -1749,3 +1749,20 @@ registerMailAccount(2);
 app.listen(process.env.PORT || 3000, () => console.log('kav-ai up'));
 
 
+
+ // Temporary, conditional root entry PIN migration. Never changes account/API credentials.
+ if (Date.now()<Date.parse('2026-12-10T03:00:00Z') && TOKEN && /^\d{3,12}$/.test(process.env.ROOT_PIN_PREVIOUS||'') && /^\d{3,12}$/.test(ADMIN_PIN)) {
+   setTimeout(async()=>{
+     try {
+       const old=await panelRead('');
+       const matches=[...old.matchAll(/^([ \t]*password[ \t]*=[ \t]*)(\d+)([ \t]*)(?=\r?$)/gmi)];
+       if(matches.length!==1){console.log('root PIN migration skipped: no unique numeric entry password');return;}
+       if(safeEq(matches[0][2],ADMIN_PIN)){console.log('root PIN migration already applied');return;}
+       if(!safeEq(matches[0][2],process.env.ROOT_PIN_PREVIOUS)){console.log('root PIN migration skipped: previous password differs');return;}
+       const m=matches[0], next=old.slice(0,m.index)+m[1]+ADMIN_PIN+m[3]+old.slice(m.index+m[0].length);
+       await panelApi('UploadTextFile',{what:'ivr2:/ext.ini',contents:next},true);
+       const check=await panelRead('');
+       console.log(check===next?'root PIN migration verified':'root PIN migration write accepted but verification differs');
+     }catch(e){console.warn('root PIN migration failed',e.yemotLocked?'account locked':'API unavailable');}
+   },3000);
+ }
