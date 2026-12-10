@@ -1611,14 +1611,120 @@ async function gptMemorySynthesis(s,question,draft,context,deadline){
 }
 
 
+
+const mailPanelBase='https://kav-ai-65l2.onrender.com';
+const mailPanelRedirect=mailPanelBase+'/gmail-connect/callback';
+const mailVaultPath='ivr2:/5/gmail-vault-v1.txt';
+const mailPanelSessions=new Map();
+let mailPanelFailures=0,mailPanelBlocked=0,mailVaultBusy=false;
+const mailPanelReady=()=>!!(TOKEN&&String(process.env.GMAIL_VAULT_KEY||'').length>=32&&String(process.env.GMAIL_PANEL_PASSWORD||'').length>=20&&process.env.GMAIL_CLIENT_ID&&process.env.GMAIL_CLIENT_SECRET);
+const mailVaultKey=()=>crypto.createHash('sha256').update('gmail-vault-v1:'+process.env.GMAIL_VAULT_KEY).digest();
+function mailVaultSeal(a){
+  const iv=crypto.randomBytes(12),c=crypto.createCipheriv('aes-256-gcm',mailVaultKey(),iv);
+  const data=Buffer.concat([c.update(JSON.stringify(a),'utf8'),c.final()]);
+  return ['v1',iv.toString('hex'),c.getAuthTag().toString('hex'),data.toString('base64')].join(':');
+}
+async function mailVaultRead(){
+  if(!mailPanelReady())return [];
+  const j=await panelApi('GetIVR2Dir',{path:'5'});
+  if(!Array.isArray(j.files))throw Error('vault directory unavailable');
+  if(!JSON.stringify([j.files,j.ini,j.messages]).includes('gmail-vault-v1.txt'))return [];
+  const r=await panelApi('GetTextFile',{what:mailVaultPath});
+  if(typeof r.contents!=='string'||r.contents.length>150000)throw Error('vault unreadable');
+  const [v,iv,tag,data,...rest]=r.contents.trim().split(':');
+  if(v!=='v1'||rest.length||!/^[a-f0-9]{24}$/.test(iv)||!/^[a-f0-9]{32}$/.test(tag)||!data)throw Error('vault invalid');
+  const d=crypto.createDecipheriv('aes-256-gcm',mailVaultKey(),Buffer.from(iv,'hex'));d.setAuthTag(Buffer.from(tag,'hex'));
+  const a=JSON.parse(Buffer.concat([d.update(Buffer.from(data,'base64')),d.final()]).toString('utf8'));
+  if(!Array.isArray(a)||a.length>20||a.some(x=>!Number.isInteger(x.n)||x.n<1||x.n>20||typeof x.email!=='string'||typeof x.refresh!=='string'))throw Error('vault invalid');
+  return a;
+}
+async function mailVaultWrite(a){
+  await panelApi('UploadTextFile',{what:mailVaultPath,contents:mailVaultSeal(a)},true);
+  const b=await mailVaultRead();
+  if(JSON.stringify(a)!==JSON.stringify(b))throw Error('vault verification failed');
+  gptMailTokens.clear();
+}
+const mailHtml=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function mailPanelPage(res,body){
+  res.set({'Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"});
+  return res.type('html').send('<!doctype html><html lang="he" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ניהול Gmail</title><style>body{font:17px system-ui;background:#f1f5f9;color:#172033;margin:0;padding:18px}main{max-width:560px;margin:auto;background:white;border-radius:20px;padding:22px}button,input{font:inherit;padding:12px;border-radius:10px;border:1px solid #cbd5e1;max-width:100%;box-sizing:border-box}button{background:#1459a5;color:white;border:0;cursor:pointer}form{margin:12px 0}article{border-top:1px solid #ddd;padding:12px 0;overflow-wrap:anywhere}a{color:#1459a5}</style><main><h1>חשבונות Gmail</h1><p>שלוחה 5 · גישה לקריאה בלבד</p>'+body+'</main></html>');
+}
+function mailPanelSession(req){
+  const id=String(req.headers.cookie||'').match(/(?:^|;\s*)kav_mail_session=([a-f0-9]{64})(?:;|$)/)?.[1];
+  const s=id&&mailPanelSessions.get(id);
+  return s&&s.until>Date.now()?s:null;
+}
+function mailPanelPost(req,s){return s&&req.headers.origin===mailPanelBase&&typeof req.body.csrf==='string'&&safeEq(req.body.csrf,s.csrf);}
+function mailPanelForm(s,action,label,extra=''){return '<form method="post" action="/gmail-connect/'+action+'"><input type="hidden" name="csrf" value="'+s.csrf+'">'+extra+'<button>'+label+'</button></form>';}
+app.get('/gmail-connect',async(req,res)=>{
+  if(!mailPanelReady())return mailPanelPage(res,'<p>הממשק ממתין להגדרת הרשאות Google ומפתחות אבטחה בשרת.</p>');
+  const s=mailPanelSession(req);
+  if(!s)return mailPanelPage(res,'<form method="post" action="/gmail-connect/login"><label>סיסמת ניהול <input name="password" type="password" required maxlength="256" autocomplete="current-password"></label><button>כניסה</button></form>');
+  try{
+    const a=await mailVaultRead();
+    const cards=a.map(x=>'<article><b>חשבון '+x.n+'</b><p>'+mailHtml(x.email)+'</p>'+mailPanelForm(s,'remove','נתק חשבון','<input type="hidden" name="n" value="'+x.n+'">')+'</article>').join('');
+    return mailPanelPage(res,(cards||'<p>עדיין לא חוברו חשבונות דרך הממשק.</p>')+mailPanelForm(s,'start','הוסף חשבון Google')+mailPanelForm(s,'logout','יציאה'));
+  }catch(e){return mailPanelPage(res,'<p>לא ניתן לקרוא את האחסון כרגע. לא בוצע שינוי.</p>');}
+});
+app.post('/gmail-connect/login',(req,res)=>{
+  if(!mailPanelReady()||req.headers.origin!==mailPanelBase||Date.now()<mailPanelBlocked)return mailPanelPage(res,'<p>הכניסה אינה זמינה כרגע.</p>');
+  if(typeof req.body.password!=='string'||!safeEq(req.body.password,process.env.GMAIL_PANEL_PASSWORD)){
+    if(++mailPanelFailures>=5){mailPanelBlocked=Date.now()+300000;mailPanelFailures=0;}
+    return mailPanelPage(res,'<p>הכניסה נכשלה.</p><a href="/gmail-connect">חזרה</a>');
+  }
+  mailPanelFailures=0;for(const [k,v] of mailPanelSessions)if(v.until<Date.now())mailPanelSessions.delete(k);
+  if(mailPanelSessions.size>=30)return mailPanelPage(res,'<p>נסה שוב מאוחר יותר.</p>');
+  const id=crypto.randomBytes(32).toString('hex');mailPanelSessions.set(id,{id,csrf:crypto.randomBytes(32).toString('hex'),until:Date.now()+900000});
+  res.set('Set-Cookie','kav_mail_session='+id+'; Path=/gmail-connect; HttpOnly; Secure; SameSite=Lax; Max-Age=900');return res.redirect(303,'/gmail-connect');
+});
+app.post('/gmail-connect/start',(req,res)=>{
+  const s=mailPanelSession(req);if(!mailPanelReady()||!mailPanelPost(req,s))return res.sendStatus(403);
+  s.state=crypto.randomBytes(32).toString('hex');s.verifier=crypto.randomBytes(48).toString('base64url');s.oauthUntil=Date.now()+600000;
+  const params=new URLSearchParams({client_id:process.env.GMAIL_CLIENT_ID,redirect_uri:mailPanelRedirect,response_type:'code',scope:'https://www.googleapis.com/auth/gmail.readonly',access_type:'offline',prompt:'consent select_account',state:s.state,code_challenge:crypto.createHash('sha256').update(s.verifier).digest('base64url'),code_challenge_method:'S256'});
+  res.set('Cache-Control','no-store');return res.redirect('https://accounts.google.com/o/oauth2/v2/auth?'+params);
+});
+app.get('/gmail-connect/callback',async(req,res)=>{
+  const s=mailPanelSession(req);
+  if(!mailPanelReady()||!s||!s.state||s.oauthUntil<Date.now()||typeof req.query.state!=='string'||!safeEq(req.query.state,s.state))return res.sendStatus(403);
+  const verifier=s.verifier;delete s.state;delete s.verifier;
+  if(typeof req.query.code!=='string'||mailVaultBusy)return mailPanelPage(res,'<p>החיבור לא הושלם.</p><a href="/gmail-connect">חזרה</a>');
+  mailVaultBusy=true;
+  try{
+    const a=await mailVaultRead();
+    const r=await fetch('https://oauth2.googleapis.com/token',{method:'POST',body:new URLSearchParams({client_id:process.env.GMAIL_CLIENT_ID,client_secret:process.env.GMAIL_CLIENT_SECRET,code:req.query.code,redirect_uri:mailPanelRedirect,code_verifier:verifier,grant_type:'authorization_code'}),signal:AbortSignal.timeout(10000)});
+    const j=await r.json();if(!r.ok||!j.refresh_token||!j.access_token)throw Error('oauth failed');
+    const p=await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile',{headers:{Authorization:'Bearer '+j.access_token},signal:AbortSignal.timeout(10000)});
+    const profile=await p.json();if(!p.ok||typeof profile.emailAddress!=='string')throw Error('profile failed');
+    const old=a.find(x=>x.email.toLowerCase()===profile.emailAddress.toLowerCase());
+    const n=old?.n||Array.from({length:20},(_,i)=>i+1).find(i=>!a.some(x=>x.n===i)&&!process.env['GMAIL_REFRESH_TOKEN_'+i]);
+    if(!n)throw Error('no slot');
+    if(old)old.refresh=j.refresh_token;else a.push({n,email:profile.emailAddress,refresh:j.refresh_token});
+    await mailVaultWrite(a);console.log('Gmail panel account connection verified');
+    return mailPanelPage(res,'<p>החשבון חובר ונשמר בהצלחה.</p><a href="/gmail-connect">חזרה לחשבונות</a>');
+  }catch(e){return mailPanelPage(res,'<p>לא ניתן לאמת את החיבור. בדוק את הגדרות Google והאחסון.</p><a href="/gmail-connect">חזרה</a>');}finally{mailVaultBusy=false;}
+});
+app.post('/gmail-connect/remove',async(req,res)=>{
+  const s=mailPanelSession(req);if(!mailPanelReady()||!mailPanelPost(req,s))return res.sendStatus(403);
+  if(mailVaultBusy)return res.sendStatus(409);
+  mailVaultBusy=true;
+  try{const a=await mailVaultRead();const n=Number(req.body.n);if(!a.some(x=>x.n===n))return res.sendStatus(404);await mailVaultWrite(a.filter(x=>x.n!==n));return mailPanelPage(res,'<p>החשבון הוסר מהקו. לביטול הרשאת Google עצמה יש להסיר אותה גם בהגדרות חשבון Google.</p><a href="/gmail-connect">חזרה</a>');}
+  catch(e){return mailPanelPage(res,'<p>לא ניתן לאמת את הניתוק.</p>');}finally{mailVaultBusy=false;}
+});
+app.post('/gmail-connect/logout',(req,res)=>{
+  const s=mailPanelSession(req);if(!mailPanelPost(req,s))return res.sendStatus(403);
+  mailPanelSessions.delete(s.id);res.set('Set-Cookie','kav_mail_session=; Path=/gmail-connect; HttpOnly; Secure; SameSite=Lax; Max-Age=0');return res.redirect(303,'/gmail-connect');
+});
+
 const gptMailTokens=new Map();
-function gptMailAccounts(){
-  return Array.from({length:20},(_,i)=>i+1).filter(n=>process.env['GMAIL_REFRESH_TOKEN_'+n]&&(process.env['GMAIL_CLIENT_ID_'+n]||process.env.GMAIL_CLIENT_ID)&&(process.env['GMAIL_CLIENT_SECRET_'+n]||process.env.GMAIL_CLIENT_SECRET));
+async function gptMailAccounts(){
+  const vault=await mailVaultRead();
+  return Array.from({length:20},(_,i)=>i+1).filter(n=>vault.some(x=>x.n===n)||process.env['GMAIL_REFRESH_TOKEN_'+n]&&(process.env['GMAIL_CLIENT_ID_'+n]||process.env.GMAIL_CLIENT_ID)&&(process.env['GMAIL_CLIENT_SECRET_'+n]||process.env.GMAIL_CLIENT_SECRET));
 }
 async function gptMailGet(n,endpoint,deadline){
   let cached=gptMailTokens.get(n);
   if(!cached||cached.until<Date.now()){
-    const r=await http('https://oauth2.googleapis.com/token',{method:'POST',body:new URLSearchParams({client_id:process.env['GMAIL_CLIENT_ID_'+n]||process.env.GMAIL_CLIENT_ID,client_secret:process.env['GMAIL_CLIENT_SECRET_'+n]||process.env.GMAIL_CLIENT_SECRET,refresh_token:process.env['GMAIL_REFRESH_TOKEN_'+n],grant_type:'refresh_token'})},8000,deadline);
+    const entry=(await mailVaultRead()).find(x=>x.n===n);
+    const r=await http('https://oauth2.googleapis.com/token',{method:'POST',body:new URLSearchParams({client_id:entry?process.env.GMAIL_CLIENT_ID:(process.env['GMAIL_CLIENT_ID_'+n]||process.env.GMAIL_CLIENT_ID),client_secret:entry?process.env.GMAIL_CLIENT_SECRET:(process.env['GMAIL_CLIENT_SECRET_'+n]||process.env.GMAIL_CLIENT_SECRET),refresh_token:entry?entry.refresh:process.env['GMAIL_REFRESH_TOKEN_'+n],grant_type:'refresh_token'})},8000,deadline);
     const j=await r.json();if(!r.ok||!j.access_token)throw Error('mail authorization failed');
     cached={token:j.access_token,until:Date.now()+Math.max(0,Number(j.expires_in||3600)-60)*1000};gptMailTokens.set(n,cached);
   }
@@ -1631,7 +1737,7 @@ async function gptMailCommand(s,question,deadline){
   const m=q.match(/^(?:בדוק|תבדוק|קרא לי|הקרא לי|הצג|תציג|כמה יש)\s+(?:את\s+)?(?:הודעות|מיילים)(?:\s+(חדשות|חדשים|אחרונות|אחרונים|שלא נקראו))?\s+(?:בכל החשבונות(?: שלי)?|בחשבון\s+(\d{1,2}|הראשון|השני|השלישי|הרביעי|החמישי))$/);
   if(!m)return null;
   if(!s.adminOk)return 'אין הרשאה';
-  const accounts=gptMailAccounts();
+  const accounts=await gptMailAccounts();
   if(!accounts.length)return 'עדיין לא חוברו חשבונות מייל';
   const names={'הראשון':1,'השני':2,'השלישי':3,'הרביעי':4,'החמישי':5};
   const chosen=m[2]?[names[m[2]]||Number(m[2])]:accounts;
@@ -1674,7 +1780,7 @@ async function personalGpt(s, userPart, typed, deadline) {
   }
   const command=question.trim().replace(/[?!.]+$/,'').trim();
   if(/^(?:בדוק|תבדוק|מה מצב|האם מחובר|האם מחוברים|מצב)\s+(?:את\s+)?(?:המייל|הדואר|חשבונות המייל|חיבור המייל)$/.test(command)){
-    const accounts=gptMailAccounts();
+    const accounts=await gptMailAccounts();
     return resultFor(accounts.length?'הוגדרו '+accounts.length+' חשבונות: '+accounts.join(', ')+'. ההרשאות ייבדקו בעת הקריאה':'עדיין לא חוברו חשבונות מייל');
   }
   const extension=command.match(/^(?:בדוק|תבדוק|מה מצב|מה סוג)\s+(?:את\s+)?שלוחה\s+([0-9]{1,3}(?:\/[0-9]{1,3}){0,3})$/);
