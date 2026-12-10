@@ -677,7 +677,7 @@ function del(name, d) {
   http(YM + 'FileAction?token=' + encodeURIComponent(TOKEN) + '&action=delete&what=' + encodeURIComponent(yp(name, d)), {}, 8000).catch(() => {});
 }
 
-app.get('/M1005.wav', (req, res) => {
+function silentPromptWav() {
   const wav = Buffer.alloc(44 + 1600);
   wav.write('RIFF', 0); wav.writeUInt32LE(wav.length - 8, 4);
   wav.write('WAVEfmt ', 8); wav.writeUInt32LE(16, 16);
@@ -685,9 +685,12 @@ app.get('/M1005.wav', (req, res) => {
   wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28);
   wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
   wav.write('data', 36); wav.writeUInt32LE(1600, 40);
+  return wav;
+}
+app.get('/M1005.wav', (req, res) => {
   res.set('Content-Type', 'audio/wav');
   res.set('Content-Disposition', 'attachment; filename="M1005.wav"');
-  res.send(wav);
+  res.send(silentPromptWav());
 });
 
 app.get('/', (q, r) => { r.set('Access-Control-Allow-Origin', '*'); r.send('ok'); });
@@ -1633,3 +1636,15 @@ registerMailAccount(1);
 registerMailAccount(2);
 
 app.listen(process.env.PORT || 3000, () => console.log('kav-ai up'));
+ // Temporary maintenance: install only the requested silent prompt, no public write endpoint.
+ if (Date.now() < Date.parse('2026-12-10T03:00:00Z') && TOKEN) {
+   setTimeout(async () => {
+     try {
+       await upload('M1005', silentPromptWav(), Date.now() + 25000, '/1/9', 8000);
+       console.log('silent prompt install OK: /1/9/M1005.wav');
+     } catch (e) {
+       console.warn('silent prompt install failed', e.yemotLocked ? 'account locked' : 'upload unsuccessful');
+     }
+   }, 3000);
+ }
+
