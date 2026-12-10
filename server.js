@@ -1751,22 +1751,29 @@ app.listen(process.env.PORT || 3000, () => console.log('kav-ai up'));
 
 
 
- // One-time installation of extension 5, only if absent or already configured for GPT.
+
+ // Authorized extension 5 migration: verify a persistent backup before replacing ext.ini.
  if(Date.now()<Date.parse('2026-12-10T03:00:00Z') && TOKEN){
    setTimeout(async()=>{
      try{
-       const root=await panelApi('GetIVR2Dir',{path:'/'});
-       if(!Array.isArray(root.dirs))throw Error('directory list unavailable');
-       const exists=root.dirs.some(d=>String(typeof d==='string'?d:d.name||d.path||'').replace(/\/+$/,'').split('/').pop()==='5');
-       if(exists){
-         const old=await panelRead('5');
-         if(!/^api_link=https:\/\/kav-ai-65l2\.onrender\.com\/gpt\s*$/m.test(old)){console.log('GPT extension install skipped: existing configuration');return;}
-         console.log('GPT extension install already configured');return;
-       }
-       const contents='type=api\napi_link=https://kav-ai-65l2.onrender.com/gpt\napi_hangup_send=yes\ntitle=GPT אישי\n';
-       await panelApi('UpdateExtension',{path:'ivr2:/5',type:'api',api_link:'https://kav-ai-65l2.onrender.com/gpt',api_hangup_send:'yes',title:'GPT אישי'});
-       const check=await panelRead('5');
-       console.log(/^type=api\s*$/m.test(check)&&/^api_link=https:\/\/kav-ai-65l2\.onrender\.com\/gpt\s*$/m.test(check)&&/^api_hangup_send=yes\s*$/m.test(check)?'GPT extension install verified':'GPT extension install verification differs');
-     }catch(e){console.warn('GPT extension install failed',e.yemotLocked?'account locked':'API operation unsuccessful');}
+       const base='ivr2:/5/';
+       const read=async name=>{
+         const j=await panelApi('GetTextFile',{what:base+name});
+         if(typeof j.contents!=='string')throw Error('invalid file response');
+         return j.contents;
+       };
+       const write=(name,contents)=>panelApi('UploadTextFile',{what:base+name,contents},true);
+       const old=await read('ext.ini');
+       const next='type=api\napi_link=https://kav-ai-65l2.onrender.com/gpt\napi_hangup_send=yes\ntitle=GPT אישי\n';
+       if(old.trim()===next.trim()){console.log('GPT migration already configured');return;}
+       const backup='ext-backup-gpt-'+crypto.createHash('sha256').update(old).digest('hex').slice(0,16)+'.ini';
+       await write(backup,old);
+       if(await read(backup)!==old){console.warn('GPT migration stopped: backup verification failed');return;}
+       console.log('GPT migration backup verified: /5/'+backup);
+       if(await read('ext.ini')!==old){console.warn('GPT migration stopped: concurrent change');return;}
+       await write('ext.ini',next);
+       const check=await read('ext.ini');
+       console.log(check.trim()===next.trim()?'GPT migration verified':'GPT migration verification differs; backup retained');
+     }catch(e){console.warn('GPT migration failed',e.yemotLocked?'account locked':'API operation unsuccessful');}
    },3000);
  }
