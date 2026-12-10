@@ -1734,8 +1734,9 @@ async function gptMailGet(n,endpoint,deadline,body){
 }
 
 const gptMailClean=t=>String(t||'').replace(/[\u0000-\u001f\u007f<>#*%[\]]/g,' ').replace(/\s+/g,' ').trim();
+const gptMailSpeakAddress=t=>String(t).split('').map(c=>({'.':' נקודה ','@':' שטרודל ','-':' מקף ','_':' קו תחתון ','+':' פלוס '}[c]||c)).join('');
 const gptMailHeader=(m,k)=>String(m.payload?.headers?.find(h=>String(h.name).toLowerCase()===k.toLowerCase())?.value||'');
-const gptMailAddress=t=>{const v=String(t||'').trim();const m=v.match(/<([^<>]+)>$/);const a=m?m[1]:v;return /^[A-Za-z0-9.!#$%&'*+/=?^_~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(a)&&a.length<=254?a:null;};
+const gptMailAddress=t=>{const v=String(t||'').trim();const m=v.match(/<([^<>]+)>$/);const a=m?m[1]:v;return /^[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(a)&&a.length<=254?a:null;};
 function gptMailBody(p){
   if(!p||p.filename||p.body?.attachmentId)return '';
   if(p.mimeType==='text/plain'&&p.body?.data)return Buffer.from(p.body.data,'base64url').toString('utf8');
@@ -1770,7 +1771,7 @@ async function gptMailAdvanced(s,question,deadline){
     }catch(e){return 'לא התקבל אישור שליחה. בדוק בתיקיית נשלחו ובהרשאות החשבון לפני ניסיון נוסף';}
   }
   if(cmd==='המשך קריאת מייל')return gptMailPage(s);
-  const read=cmd.match(/^(?:קרא|הקרא)(?: לי)? (?:את )?(?:המייל|ההודעה) (?:האחרונ[הון]|מספר (\d{1,2})) בחשבון (\d{1,2})$/);
+  const read=cmd.match(/^(?:קרא|הקרא)(?: לי)? (?:את )?(?:המייל|ההודעה) (?:האחרו(?:ן|נה)|מספר (\d{1,2})) בחשבון (\d{1,2})$/);
   const send=q.match(/^שלח מייל מחשבון (\d{1,2}) אל (\S+) נושא (.+?) תוכן ([\s\S]+)$/);
   const reply=q.match(/^השב למייל תוכן ([\s\S]+)$/);
   if(!read&&!send&&!reply){
@@ -1786,7 +1787,8 @@ async function gptMailAdvanced(s,question,deadline){
       const id=list.messages?.[i-1]?.id;if(!id||!/^[a-zA-Z0-9_-]+$/.test(id))return 'ההודעה לא נמצאה';
       const m=await gptMailGet(n,'messages/'+id+'?format=full',deadline);
       const body=gptMailBody(m.payload);
-      s.gptMailRead={n,id,body:body.slice(0,100000),offset:0,subject:gptMailHeader(m,'Subject'),to:gptMailAddress(gptMailHeader(m,'Reply-To')||gptMailHeader(m,'From')),messageId:gptMailHeader(m,'Message-ID'),threadId:m.threadId};
+      const profile=await gptMailGet(n,'profile',deadline);
+      s.gptMailRead={n,id,from:profile.emailAddress,body:body.slice(0,100000),offset:0,subject:gptMailHeader(m,'Subject'),to:gptMailAddress(gptMailHeader(m,'Reply-To')||gptMailHeader(m,'From')),messageId:gptMailHeader(m,'Message-ID'),threadId:m.threadId};
       return 'מאת '+gptMailClean(gptMailHeader(m,'From'))+' . נושא '+gptMailClean(s.gptMailRead.subject)+' . '+(body?gptMailPage(s):'אין גרסת טקסט רגיל זמינה להקראה');
     }
     const x=s.gptMailRead;
@@ -1797,10 +1799,10 @@ async function gptMailAdvanced(s,question,deadline){
     if(!to||!subject||subject.length>160||/[\r\n]/.test(subject)||!body||body.length>3000)return 'כתובת הנמען או תוכן הטיוטה אינם תקינים';
     if(!(await gptMailAccounts()).includes(n))return 'החשבון אינו מחובר';
     const p=await gptMailGet(n,'profile',deadline),from=gptMailAddress(p.emailAddress);
-    if(!from)return 'לא ניתן לזהות את החשבון';
+    if(!from||reply&&from!==x.from)return 'לא ניתן לזהות את החשבון או שהחשבון השתנה';
     if(reply&&(!/^<[^<>\s]+>$/.test(x.messageId)||!/^[a-zA-Z0-9_-]+$/.test(x.threadId||'')))return 'לא ניתן לזהות את שרשור ההודעה בבטחה';
     s.gptMailDraft={n,from,to,subject,body,until:Date.now()+180000,...(reply?{messageId:x.messageId,threadId:x.threadId}:{})};
-    return 'טיוטה בלבד. מחשבון '+n+' '+gptMailClean(from)+' אל '+gptMailClean(to)+' . נושא '+gptMailClean(subject)+' . תוכן '+gptMailClean(body)+' . לשליחה אמור אשר שליחת מייל. לביטול אמור בטל שליחת מייל';
+    return 'טיוטה בלבד. מחשבון '+n+' '+gptMailSpeakAddress(from)+' אל '+gptMailSpeakAddress(to)+' . נושא '+gptMailClean(subject)+' . תוכן '+gptMailClean(body)+' . לשליחה אמור אשר שליחת מייל. לביטול אמור בטל שליחת מייל';
   }catch(e){return 'פעולת המייל לא הצליחה. בדוק את החיבור וההרשאות';}
 }
 
