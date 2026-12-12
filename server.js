@@ -1445,7 +1445,7 @@ const ADMIN_PHONE = normalizeAdminPhone(process.env.ADMIN_PHONE);
 const ADMIN_PIN = String(process.env.ADMIN_PIN || '');
 const ADMIN_SYS = buildSys('2', '') + ' אתה במצב ניהול קולי מאובטח. הסבר למנהל על הגדרות המערכת, תקלות ואפשרויות ניהול. אין לך הרשאה לשנות קוד, שרת או הגדרות בשיחה זו. לעולם אל תטען ששינוי בוצע אם לא הופעל כלי ניהול מאומת. אל תבקש סיסמאות או מפתחות API בקול.';
 const adminAuth = (q, s) => {
-  if (!ADMIN_PHONE || !/^\d{3,12}$/.test(ADMIN_PIN) || normalizeAdminPhone(phoneOf(q)) !== ADMIN_PHONE) return false;
+  if (!ADMIN_PHONE || !/^\d{3,32}$/.test(ADMIN_PIN) || normalizeAdminPhone(phoneOf(q)) !== ADMIN_PHONE) return false;
   if (s.adminOk) return true;
   const entered = String(q[s.p] || '').trim();
   if (s.mode === 'admin-pin' && entered && safeEq(entered, ADMIN_PIN)) {
@@ -1457,11 +1457,11 @@ const adminAuth = (q, s) => {
 };
 app.all('/admin', async (req, res) => {
   const q = { ...req.query, ...req.body };
-  const id = idOf(q);
+  const id = 'admin-' + idOf(q);
   res.type('text/plain');
   try {
     if (q.hangup === 'yes') { endCall(id); return res.send('noop=bye'); }
-    if (!ADMIN_PHONE || !/^\d{3,12}$/.test(ADMIN_PIN)) return res.send('id_list_message=t-' + sp('מצב ניהול עדיין לא הופעל יש להגדיר מספר מנהל וקוד סודי'));
+    if (!ADMIN_PHONE || !/^\d{3,32}$/.test(ADMIN_PIN)) return res.send('id_list_message=t-' + sp('מצב ניהול עדיין לא הופעל יש להגדיר מספר מנהל וקוד סודי'));
     if (normalizeAdminPhone(phoneOf(q)) !== ADMIN_PHONE) return res.send('id_list_message=t-' + sp('אין הרשאה לכניסה לשלוחה זו'));
     const s = calls[id] || (calls[id] = newSession(EXT_FIRST.d, ADMIN_SYS, sp('שלום הגעת למצב ניהול קולי'), { ph: phoneOf(q), adminOk: false }));
     s.saveHistory = false;
@@ -1472,7 +1472,7 @@ app.all('/admin', async (req, res) => {
       s.n++;
       s.mode = 'admin-pin';
       s.p = 'P' + s.e + s.n;
-      return res.send('read=t-' + sp('הקש קוד מנהל ולסיום סולמית') + '=' + s.p + ',no,12,3,15,No');
+      return res.send('read=t-' + sp('הקש קוד מנהל ולסיום סולמית') + '=' + s.p + ',no,' + Math.max(12, ADMIN_PIN.length) + ',3,15,No');
     }
     if (!s.mode) return res.send(tapAny(s, 't-' + sp('מצב ניהול פעיל אפשר לשאול על מצב המערכת או לבקש הדרכה')));
     const out = await turnStep(s, q, id, Date.now());
@@ -1916,7 +1916,7 @@ app.all('/gpt',async(req,res)=>{
   try{
     if(!gptCallbackKey || !safeEq(String(req.query.gpt_key||''),gptCallbackKey))return res.send('id_list_message=t-'+sp('אין הרשאה'));
     if(q.hangup==='yes'){endCall(id);return res.send('noop=bye');}
-    if(!GROQ_KEYS.length||!ADMIN_PHONE||!/^\d{3,12}$/.test(ADMIN_PIN)||normalizeAdminPhone(phoneOf(q))!==ADMIN_PHONE||!q.ApiCallId)return res.send('id_list_message=t-'+sp('אין הרשאה או שהשירות לא הוגדר'));
+    if(!GROQ_KEYS.length||!ADMIN_PHONE||!/^\d{3,32}$/.test(ADMIN_PIN)||normalizeAdminPhone(phoneOf(q))!==ADMIN_PHONE||!q.ApiCallId)return res.send('id_list_message=t-'+sp('אין הרשאה או שהשירות לא הוגדר'));
     const s=calls[id]||(calls[id]=newSession('/5','אתה עוזר אישי בעברית. ענה בקצרה ובבהירות לשיחה טלפונית. אין לך גישה למייל או לחשבונות חיצוניים ואין לך יכולת לבצע בהם פעולות. חפש באינטרנט לפי הצורך באופן אוטומטי, בלי לבקש אישור. אל תטען שביצעת פעולה חיצונית. שמור על שפה מכובדת ונקייה.', '',{ph:phoneOf(q),personalGpt:true,adminOk:false}));
     s.t=Date.now();
     if(requestedRootByStar(s,q)){endCall(id);return res.send('go_to_folder=/');}
@@ -1927,7 +1927,7 @@ app.all('/gpt',async(req,res)=>{
         if(++gptFailures>=5){gptBlockedUntil=Date.now()+300000;gptFailures=0;endCall(id);return res.send('id_list_message=t-'+sp('נסה שוב בעוד חמש דקות'));}
       }
       s.n++;s.mode='admin-pin';s.p='P'+s.e+s.n;
-      return res.send('read=t-'+sp('הקש קוד אישי ולסיום סולמית')+'='+s.p+',no,12,3,15,No');
+      return res.send('read=t-'+sp('הקש קוד אישי ולסיום סולמית')+'='+s.p+',no,' + Math.max(12, ADMIN_PIN.length) + ',3,15,No');
     }
     if(!s.mode || s.mode==='answer-playback' || s.mode==='admin-pin')gptMemoryPrefetch(s);
     if(s.mode==='answer-playback' && !s.job)return res.send(tapAny(s,'t-'+KB_MORE));
@@ -1938,7 +1938,7 @@ app.all('/gpt',async(req,res)=>{
 
 app.all('/history', async (req, res) => {
   const q = { ...req.query, ...req.body };
-  const id = idOf(q);
+  const id = 'history-' + idOf(q);
   res.type('text/plain');
   const T0 = Date.now();
   try {
@@ -2124,7 +2124,7 @@ app.all(account===1 ? ['/mail/1','/mail'] : '/mail/2', async (req,res)=>{
   const say=t=>res.send('id_list_message=t-'+mailSpeech(t));
   if (!mailPhone || !/^\d{3,12}$/.test(mailPin) || mailSecret.length<32 || !mailClient || !mailClientSecret || !mailRefresh) return say('חיבור המייל עדיין לא הוגדר');
   if (!safeEq(String(req.query.mail_key || ''),mailSecret) || normalizeAdminPhone(phoneOf(q))!==mailPhone || !q.ApiCallId) return say('אין הרשאה');
-  const id=idOf(q);
+  const id=account+'-'+idOf(q);
   if(q.hangup==='yes'){mailCalls.delete(id);return res.send('noop=bye');}
   const now=Date.now();
   for(const [k,v] of mailCalls) if(now-v.t>300000) mailCalls.delete(k);
